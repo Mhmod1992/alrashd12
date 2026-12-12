@@ -79,6 +79,7 @@ interface StickyNoteInputProps {
     onToggleStamp?: (stamp: import('../types').ReportStamp) => void;
     reportStamps?: import('../types').ReportStamp[];
     isCompleting?: boolean;
+    isPrintPreparing?: boolean;
     activeNoteStage?: 'workshop' | 'field';
     onChangeNoteStage?: (stage: 'workshop' | 'field') => void;
 }
@@ -188,6 +189,7 @@ export const StickyNoteInput: React.FC<StickyNoteInputProps> = ({
     onToggleStamp,
     reportStamps = [],
     isCompleting = false,
+    isPrintPreparing = false,
     activeNoteStage,
     onChangeNoteStage
 }) => {
@@ -261,7 +263,7 @@ export const StickyNoteInput: React.FC<StickyNoteInputProps> = ({
     // Smart Global Typing Capture: Focus textarea when user starts typing on keyboard
     useEffect(() => {
         const handleGlobalTypeCapture = (e: KeyboardEvent) => {
-            if (isLocked || isHandwritten || isSubmitting || !canManageNotes) return;
+            if (isLocked || isHandwritten || isSubmitting || isPrintPreparing || !canManageNotes) return;
 
             // Ignore modifier keys
             if (e.ctrlKey || e.altKey || e.metaKey) return;
@@ -291,7 +293,7 @@ export const StickyNoteInput: React.FC<StickyNoteInputProps> = ({
 
         window.addEventListener('keydown', handleGlobalTypeCapture);
         return () => window.removeEventListener('keydown', handleGlobalTypeCapture);
-    }, [isLocked, isHandwritten, isSubmitting, canManageNotes, isBulkModalOpen, isCameraPageOpen, isConfirmingComplete]);
+    }, [isLocked, isHandwritten, isSubmitting, isPrintPreparing, canManageNotes, isBulkModalOpen, isCameraPageOpen, isConfirmingComplete]);
 
     // Close color menu on click outside
     useEffect(() => {
@@ -544,8 +546,13 @@ export const StickyNoteInput: React.FC<StickyNoteInputProps> = ({
                 </button>
             )}
             {onPrint && canPrint && (
-                <button onClick={onPrint} className="p-2 text-slate-500 hover:text-purple-600 hover:bg-purple-50 dark:hover:bg-slate-800 rounded-full transition-colors" title="طباعة">
-                    <PrinterIcon className="w-5 h-5" />
+                <button
+                    onClick={onPrint}
+                    disabled={isPrintPreparing || isSubmitting}
+                    className={`p-2 rounded-full transition-colors ${isPrintPreparing || isSubmitting ? 'text-purple-400 cursor-wait opacity-60' : 'text-slate-500 hover:text-purple-600 hover:bg-purple-50 dark:hover:bg-slate-800'}`}
+                    title={isPrintPreparing ? 'جاري الحفظ...' : 'طباعة'}
+                >
+                    {isPrintPreparing ? <RefreshCwIcon className="w-5 h-5 animate-spin" /> : <PrinterIcon className="w-5 h-5" />}
                 </button>
             )}
             

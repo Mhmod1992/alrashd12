@@ -81,6 +81,9 @@ export const FillRequest: React.FC = () => {
     const [isReviewPromptModalOpen, setIsReviewPromptModalOpen] = useState(false);
     const [isCompleting, setIsCompleting] = useState(false);
     const [isProcessingWhatsApp, setIsProcessingWhatsApp] = useState(false);
+    const [printSaveModalState, setPrintSaveModalState] = useState<'idle' | 'saving' | 'error'>('idle');
+    const [printSaveError, setPrintSaveError] = useState<string | null>(null);
+    const isPreparingPrintRef = useRef(false);
 
 
     // UI state
@@ -151,16 +154,44 @@ export const FillRequest: React.FC = () => {
         setLoadedTabs(new Set());
 
         return () => {
-            if (debounceTimeoutRef.current || hasUnsavedChangesRef.current) {
-                if (debounceTimeoutRef.current) {
-                    clearTimeout(debounceTimeoutRef.current);
-                    debounceTimeoutRef.current = null;
-                }
-                if (hasUnsavedChangesRef.current && performSaveRef.current) {
-                    performSaveRef.current(false, undefined, { skipStateUpdate: true }).catch((err: any) => {
-                        console.error('Flush save on unmount/switch failed:', err);
-                    });
-                }
+            if (debounceTimeoutRef.current) {
+                clearTimeout(debounceTimeoutRef.current);
+                debounceTimeoutRef.current = null;
+            }
+            const snapshotRequest = latestRequestRef.current;
+            const hasPendingDeletes =
+                Array.from(pendingNoteDeletesRef.current.values()).some(d => !d.saved) ||
+                Array.from(pendingFindingDeletesRef.current.values()).some(d => !d.saved);
+            const hasPendingToFlush =
+                hasUnsavedChangesRef.current ||
+                pendingNoteUpsertsRef.current.size > 0 ||
+                pendingFindingUpsertsRef.current.size > 0 ||
+                hasPendingDeletes ||
+                dirtyReorderSectionRef.current !== null;
+
+            if (hasPendingToFlush && snapshotRequest && isInitialDataLoadedRef.current && performSaveRef.current) {
+                const clonedCatNotes: Record<string, Note[]> = {};
+                Object.keys(inspectionDataRef.current.categoryNotes || {}).forEach(k => {
+                    clonedCatNotes[k] = [...(inspectionDataRef.current.categoryNotes[k] || [])];
+                });
+                const flushState = {
+                    request: snapshotRequest,
+                    generalNotes: [...(inspectionDataRef.current.generalNotes || [])],
+                    categoryNotes: clonedCatNotes,
+                    structuredFindings: [...(inspectionDataRef.current.structuredFindings || [])],
+                    voiceMemos: { ...(inspectionDataRef.current.voiceMemos || {}) },
+                    activityLog: [...(inspectionDataRef.current.activityLog || [])],
+                    pendingNoteUpserts: new Map(pendingNoteUpsertsRef.current),
+                    pendingNoteDeletes: new Set(pendingNoteDeletesRef.current.keys()),
+                    pendingFindingUpserts: new Map(pendingFindingUpsertsRef.current),
+                    pendingFindingDeletes: new Set(pendingFindingDeletesRef.current.keys()),
+                    reorderSection: dirtyReorderSectionRef.current,
+                    loadedTabs: new Set(loadedTabsRef.current),
+                    hasActivePeers: activePeersOnRequestRef.current.size > 0
+                };
+                performSaveRef.current(false, undefined, { skipStateUpdate: true, flushState }).catch((err: any) => {
+                    console.error('Flush save on unmount/switch failed:', err);
+                });
             }
             isMounted.current = false;
             setIsFocusMode(false);
@@ -171,6 +202,13 @@ export const FillRequest: React.FC = () => {
             deletedNoteIdsRef.current.clear();
             recentlyAddedFindingIdsRef.current.clear();
             deletedFindingIdsRef.current.clear();
+            pendingNoteUpsertsRef.current.clear();
+            pendingNoteDeletesRef.current.clear();
+            pendingFindingUpsertsRef.current.clear();
+            pendingFindingDeletesRef.current.clear();
+            dirtyReorderSectionRef.current = null;
+            activePeersOnRequestRef.current.clear();
+            setActivePeersOnRequest([]);
         };
     }, [selectedRequestId, setIsFocusMode, setHasUnsavedChanges]);
 
@@ -198,7 +236,7 @@ export const FillRequest: React.FC = () => {
                 }
             }
             if (bulkMoveDropdownRef.current && !bulkMoveDropdownRef.current.contains(event.target as Node)) {
-                if (!targetElement.closest('.bulk-move-container')) {
+                if (!targetElement.closest('.bulk-move-container') && !targetElement.closest('.bulk-move-dropdown-container')) {
                     setIsBulkMoveDropdownOpen(false);
                 }
             }
@@ -293,6 +331,8 @@ export const FillRequest: React.FC = () => {
                 try {
                     trackDataTransfer(estimateObjectSize(updatedRequest));
                     await updateRequest(updatedRequest);
+                    inspectionDataRef.current.generalNotes = updatedNotes;
+                    inspectionDataRef.current.activityLog = newActivityLog;
                     if (isMounted.current) {
                         setGeneralNotes(updatedNotes);
                         setActivityLog(newActivityLog);
@@ -304,6 +344,7 @@ export const FillRequest: React.FC = () => {
                 }
             }
         } else {
+            const removedIds = generalNotes.filter(n => n.text === '__HANDWRITTEN_REPORT_TRUE__').map(n => n.id);
             const updatedNotes = generalNotes.filter(n => n.text !== '__HANDWRITTEN_REPORT_TRUE__');
             
             const newLog = createActivityLog('إلغاء التقرير اليدوي', 'تم إلغاء خيار التقرير اليدوي وإعادة تفعيل نموذج الكتابة الإلكتروني');
@@ -317,8 +358,14 @@ export const FillRequest: React.FC = () => {
             };
 
             try {
+                removedIds.forEach(id => {
+                    pendingNoteDeletesRef.current.set(id, { ts: Date.now(), saved: true, savedAt: Date.now() });
+                    deletedNoteIdsRef.current.set(id, Date.now());
+                });
                 trackDataTransfer(estimateObjectSize(updatedRequest));
                 await updateRequest(updatedRequest);
+                inspectionDataRef.current.generalNotes = updatedNotes;
+                inspectionDataRef.current.activityLog = newActivityLog;
                 if (isMounted.current) {
                     setGeneralNotes(updatedNotes);
                     setActivityLog(newActivityLog);
@@ -432,6 +479,17 @@ export const FillRequest: React.FC = () => {
         return images;
     }, [request, customFindingCategories]);
 
+    const liveRequestForReview = useMemo(() => {
+        if (!request) return undefined;
+        return {
+            ...request,
+            general_notes: generalNotes,
+            category_notes: categoryNotes,
+            structured_findings: structuredFindings,
+            activity_log: activityLog,
+        };
+    }, [request, generalNotes, categoryNotes, structuredFindings, activityLog]);
+
     const generalTextOnlyNotes = ((request?.general_notes as Note[]) || []).filter(note => !note.image);
 
     const getDefaultTab = useCallback(() => {
@@ -449,18 +507,30 @@ export const FillRequest: React.FC = () => {
     const debounceTimeoutRef = useRef<number | null>(null);
     const syncDelayTimeoutRef = useRef<number | null>(null);
     const pendingServerUpdateRef = useRef<InspectionRequest | null>(null);
-    // Tracks note IDs created or edited locally on this device within the last 30s.
-    // Protects pending/just-saved notes from being wiped by delayed out-of-order Realtime events.
+    // Tracks note IDs created or edited locally until confirmed in Realtime WAL (max 6s fallback).
     const recentlyAddedNoteIdsRef = useRef<Map<string, number>>(new Map());
-    // Tracks note IDs explicitly deleted on this device.
-    // Prevents zombie/stale events from resurrecting notes deleted by this user.
+    // Legacy compatibility + explicit pending delete tracking per device.
     const deletedNoteIdsRef = useRef<Map<string, number>>(new Map());
-    // Tracks finding IDs created or edited locally on this device within the last 30s.
+    // Tracks finding IDs created or edited locally until confirmed in Realtime WAL (max 6s fallback).
     const recentlyAddedFindingIdsRef = useRef<Map<string, number>>(new Map());
-    // Tracks finding IDs explicitly deleted on this device.
+    // Legacy compatibility + explicit pending delete tracking per device.
     const deletedFindingIdsRef = useRef<Map<string, number>>(new Map());
+    // Intent-based local delta tracking for conflict-free multi-device merging.
+    const pendingNoteUpsertsRef = useRef<Map<string, { sectionId: string | 'general'; note: Note; ts: number }>>(new Map());
+    const pendingNoteDeletesRef = useRef<Map<string, { ts: number; saved: boolean; savedAt?: number }>>(new Map());
+    const pendingFindingUpsertsRef = useRef<Map<string, { finding: StructuredFinding; ts: number }>>(new Map());
+    const pendingFindingDeletesRef = useRef<Map<string, { ts: number; saved: boolean; savedAt?: number }>>(new Map());
+    const dirtyReorderSectionRef = useRef<string | 'general' | null>(null);
+    // Presence tracking for collaborators viewing the exact same request (zero DB queries).
+    const activePeersOnRequestRef = useRef<Map<string, { userId: string; name: string }>>(new Map());
+    const [activePeersOnRequest, setActivePeersOnRequest] = useState<{ userId: string; name: string }[]>([]);
+    const reorderModeRef = useRef<Record<string, boolean>>(reorderMode);
+    useEffect(() => { reorderModeRef.current = reorderMode; }, [reorderMode]);
+    const lastFocusSyncAtRef = useRef<number>(0);
+    const isFocusSyncInFlightRef = useRef<boolean>(false);
     // Serializes concurrent performSave executions to prevent out-of-order overwrites.
     const activeSavePromiseRef = useRef<Promise<void> | null>(null);
+    const inFlightAddNotePromisesRef = useRef<Set<Promise<void>>>(new Set());
     const performSaveRef = useRef<any>(null);
     const setPageRef = useRef(setPage);
     useEffect(() => { setPageRef.current = setPage; }, [setPage]);
@@ -686,62 +756,120 @@ export const FillRequest: React.FC = () => {
 
 
     const latestRequestRef = useRef(request);
-    useEffect(() => { 
-        latestRequestRef.current = request; 
+    useEffect(() => {
+        if (!request) {
+            latestRequestRef.current = undefined;
+            return;
+        }
+        const prev = latestRequestRef.current;
+        if (prev && prev.id === request.id) {
+            // Protect fresh local inspection arrays if a lean broadcast arrives before postgres_changes
+            latestRequestRef.current = {
+                ...request,
+                general_notes: request.general_notes ?? prev.general_notes,
+                category_notes: request.category_notes ?? prev.category_notes,
+                structured_findings: request.structured_findings ?? prev.structured_findings,
+                voice_memos: request.voice_memos ?? prev.voice_memos,
+                activity_log: request.activity_log ?? prev.activity_log,
+            };
+        } else {
+            latestRequestRef.current = request;
+        }
         if (request?.inspection_data?.field_tested_categories) {
-            setFieldTestedCategories(prev => {
-                if (JSON.stringify(prev) === JSON.stringify(request.inspection_data?.field_tested_categories)) {
-                    return prev;
+            setFieldTestedCategories(prevTested => {
+                if (JSON.stringify(prevTested) === JSON.stringify(request.inspection_data?.field_tested_categories)) {
+                    return prevTested;
                 }
                 return request.inspection_data?.field_tested_categories || {};
             });
         }
     }, [request]);
 
-    const performSave = useCallback(async (isFinalSave = false, finalStatus?: RequestStatus, overrides?: { activityLog?: ActivityLog[], structuredFindings?: StructuredFinding[], deletedFindingIds?: string[], skipStateUpdate?: boolean }) => {
-        const executeSave = async (): Promise<void> => {
-            const currentRequest = latestRequestRef.current;
-            if (!currentRequest) return;
-            if (isLockedRef.current && !finalStatus) return;
+    type FlushStateSnapshot = {
+        request: InspectionRequest;
+        generalNotes: Note[];
+        categoryNotes: Record<string, Note[]>;
+        structuredFindings: StructuredFinding[];
+        voiceMemos: Record<string, VoiceMemo[]>;
+        activityLog: ActivityLog[];
+        pendingNoteUpserts: Map<string, { sectionId: string | 'general'; note: Note; ts: number }>;
+        pendingNoteDeletes: Set<string>;
+        pendingFindingUpserts: Map<string, { finding: StructuredFinding; ts: number }>;
+        pendingFindingDeletes: Set<string>;
+        reorderSection: string | 'general' | null;
+        loadedTabs: Set<string>;
+        hasActivePeers: boolean;
+    };
 
-            // Update interaction timestamp to prevent immediate sync from overwriting local state
+    const performSave = useCallback(async (
+        isFinalSave = false,
+        finalStatus?: RequestStatus,
+        overrides?: {
+            activityLog?: ActivityLog[];
+            structuredFindings?: StructuredFinding[];
+            deletedFindingIds?: string[];
+            deletedNoteIds?: string[];
+            reorderSection?: string | 'general';
+            forceFetchBase?: boolean;
+            skipStateUpdate?: boolean;
+            flushState?: FlushStateSnapshot;
+        }
+    ) => {
+        const executeSave = async (): Promise<void> => {
+            const flush = overrides?.flushState;
+            const currentRequest = flush?.request ?? latestRequestRef.current;
+            if (!currentRequest) return;
+            if (isLockedRef.current && !finalStatus && !flush) return;
+
             lastInteractionRef.current = Date.now();
 
             // Failsafe: Don't save if we haven't successfully loaded the initial state or still fetching
-            if (!isInitialDataLoadedRef.current || isFetchingRequestRef.current) {
+            if (!flush && (!isInitialDataLoadedRef.current || isFetchingRequestRef.current)) {
                 console.warn("Save aborted: Initial cloud data not loaded yet.");
                 return;
             }
 
-            const currentLoadedTabs = loadedTabsRef.current;
-            const { generalNotes: localGeneralNotes, categoryNotes: localCategoryNotes, voiceMemos: localVoiceMemos } = inspectionDataRef.current;
-            // Use overridden findings if provided (crucial for deletion / immediate save), otherwise use current Ref
-            const localFindings = overrides?.structuredFindings ?? inspectionDataRef.current.structuredFindings;
+            const saveSnapshotTs = Date.now();
+            const currentLoadedTabs = flush?.loadedTabs ?? loadedTabsRef.current;
+            const localGeneralNotes = flush?.generalNotes ?? inspectionDataRef.current.generalNotes;
+            const localCategoryNotes = flush?.categoryNotes ?? inspectionDataRef.current.categoryNotes;
+            const localVoiceMemos = flush?.voiceMemos ?? inspectionDataRef.current.voiceMemos;
+            const localFindings = flush?.structuredFindings ?? overrides?.structuredFindings ?? inspectionDataRef.current.structuredFindings;
+            const finalActivityLog = flush?.activityLog ?? overrides?.activityLog ?? inspectionDataRef.current.activityLog;
 
-            const finalActivityLog = overrides?.activityLog ?? inspectionDataRef.current.activityLog;
+            const activeNoteUpserts = flush ? flush.pendingNoteUpserts : pendingNoteUpsertsRef.current;
+            const activeFindingUpserts = flush ? flush.pendingFindingUpserts : pendingFindingUpsertsRef.current;
+            const activeReorderSection = flush ? flush.reorderSection : (overrides?.reorderSection ?? dirtyReorderSectionRef.current);
 
-            const clean = (items: (Note | StructuredFinding | VoiceMemo | ActivityLog)[]) => items.map(({ status, localFile, localBlob, isTranscribing, isEditingTranscription, ...item }: any) => item);
-            const cleanCategoryNotes = (notesMap: Record<string, Note[]>) => {
-                const newMap: Record<string, Note[]> = {};
-                for (const key in notesMap) { newMap[key] = clean(notesMap[key]) as Note[]; }
-                return newMap;
-            };
-            const cleanVoiceMemos = (memosMap: Record<string, VoiceMemo[]>) => {
-                const newMap: Record<string, VoiceMemo[]> = {};
-                for (const key in memosMap) { newMap[key] = clean(memosMap[key]) as VoiceMemo[]; }
-                return newMap;
+            const deletedNoteIdSet = new Set<string>(overrides?.deletedNoteIds || []);
+            if (flush) {
+                flush.pendingNoteDeletes.forEach(id => deletedNoteIdSet.add(id));
+            } else {
+                pendingNoteDeletesRef.current.forEach((_, id) => deletedNoteIdSet.add(id));
             }
 
-            // Handle Image Uploads for items that have localFile (e.g. after a failed attempt)
+            const deletedFindingIdSet = new Set<string>(overrides?.deletedFindingIds || []);
+            if (flush) {
+                flush.pendingFindingDeletes.forEach(id => deletedFindingIdSet.add(id));
+            } else {
+                pendingFindingDeletesRef.current.forEach((_, id) => deletedFindingIdSet.add(id));
+            }
+
+            // 1. Handle Image Uploads for items that still have localFile
             const uploadedGeneralNotes = [...localGeneralNotes];
             for (let i = 0; i < uploadedGeneralNotes.length; i++) {
                 const note = uploadedGeneralNotes[i];
                 if ((note.status === 'saving' || note.status === 'error') && note.localFile) {
                     try {
                         const timestamp = Date.now();
-                        const customFileName = `Req-${currentRequest.request_number}_Colored_${timestamp}_${i+1}`;
+                        const customFileName = `Req-${currentRequest.request_number}_Colored_${timestamp}_${i + 1}`;
                         const url = await uploadImage(note.localFile, 'note_images', 'colored_attachments', customFileName);
-                        uploadedGeneralNotes[i] = { ...note, image: url, localFile: undefined };
+                        const uploaded = { ...note, image: url, localFile: undefined };
+                        uploadedGeneralNotes[i] = uploaded;
+                        if (!flush && activeNoteUpserts.has(note.id)) {
+                            const entry = activeNoteUpserts.get(note.id)!;
+                            activeNoteUpserts.set(note.id, { ...entry, note: uploaded, ts: Date.now() });
+                        }
                     } catch (e) {
                         console.error("Retry upload failed for general note:", note.id, e);
                         throw e;
@@ -749,17 +877,22 @@ export const FillRequest: React.FC = () => {
                 }
             }
 
-            const uploadedCategoryNotes = { ...localCategoryNotes };
-            for (const catId in uploadedCategoryNotes) {
-                uploadedCategoryNotes[catId] = [...(uploadedCategoryNotes[catId] || [])];
+            const uploadedCategoryNotes: Record<string, Note[]> = {};
+            for (const catId in localCategoryNotes) {
+                uploadedCategoryNotes[catId] = [...(localCategoryNotes[catId] || [])];
                 for (let i = 0; i < uploadedCategoryNotes[catId].length; i++) {
                     const note = uploadedCategoryNotes[catId][i];
                     if ((note.status === 'saving' || note.status === 'error') && note.localFile) {
                         try {
                             const timestamp = Date.now();
-                            const customFileName = `Req-${currentRequest.request_number}_Colored_${timestamp}_${catId}_${i+1}`;
+                            const customFileName = `Req-${currentRequest.request_number}_Colored_${timestamp}_${catId}_${i + 1}`;
                             const url = await uploadImage(note.localFile, 'note_images', 'colored_attachments', customFileName);
-                            uploadedCategoryNotes[catId][i] = { ...note, image: url, localFile: undefined };
+                            const uploaded = { ...note, image: url, localFile: undefined };
+                            uploadedCategoryNotes[catId][i] = uploaded;
+                            if (!flush && activeNoteUpserts.has(note.id)) {
+                                const entry = activeNoteUpserts.get(note.id)!;
+                                activeNoteUpserts.set(note.id, { ...entry, note: uploaded, ts: Date.now() });
+                            }
                         } catch (e) {
                             console.error("Retry upload failed for category note:", note.id, e);
                             throw e;
@@ -768,61 +901,247 @@ export const FillRequest: React.FC = () => {
                 }
             }
 
+            // 2. Determine dirty columns BEFORE choosing base (avoid unnecessary DB payloads)
+            let isGeneralDirty =
+                (overrides?.deletedNoteIds?.length ?? 0) > 0 ||
+                activeReorderSection === 'general' ||
+                uploadedGeneralNotes.some(n => n.status === 'saving' || n.status === 'error') ||
+                Array.from(activeNoteUpserts.values()).some(u => u.sectionId === 'general');
+
+            if (!isGeneralDirty && (currentRequest.general_notes || []).some(n => deletedNoteIdSet.has(n.id) || (activeNoteUpserts.has(n.id) && activeNoteUpserts.get(n.id)!.sectionId !== 'general'))) {
+                isGeneralDirty = true;
+            }
+
+            let isCategoryNotesDirty =
+                (overrides?.deletedNoteIds?.length ?? 0) > 0 ||
+                (!!activeReorderSection && activeReorderSection !== 'general') ||
+                Object.values(uploadedCategoryNotes).some(arr => (arr || []).some(n => n.status === 'saving' || n.status === 'error')) ||
+                Array.from(activeNoteUpserts.values()).some(u => u.sectionId !== 'general');
+
+            if (!isCategoryNotesDirty) {
+                const baseCatsCheck = currentRequest.category_notes || {};
+                for (const catId in baseCatsCheck) {
+                    if ((baseCatsCheck[catId] || []).some(n => deletedNoteIdSet.has(n.id) || (activeNoteUpserts.has(n.id) && activeNoteUpserts.get(n.id)!.sectionId !== catId))) {
+                        isCategoryNotesDirty = true;
+                        break;
+                    }
+                }
+            }
+
+            let isFindingsDirty =
+                (overrides?.deletedFindingIds?.length ?? 0) > 0 ||
+                activeFindingUpserts.size > 0 ||
+                localFindings.some(f => f.status === 'saving' || f.status === 'error') ||
+                (currentRequest.structured_findings || []).some(f => deletedFindingIdSet.has(f.findingId));
+
+            // 3. Authoritative Server Base:
+            // If another employee is actively viewing this same request (via Presence), fetch fresh DB row
+            // right before merging so even sub-100ms concurrent deletions/additions never collide.
+            let baseRequest = currentRequest;
+            let fetchedFreshBase = false;
+            const shouldFetchFreshBase = flush ? flush.hasActivePeers : (activePeersOnRequestRef.current.size > 0 || Boolean(overrides?.forceFetchBase));
+            if (shouldFetchFreshBase) {
+                try {
+                    const fresh = await fetchFullRequestForSave(currentRequest.id);
+                    if (fresh) {
+                        baseRequest = fresh;
+                        fetchedFreshBase = true;
+                        if (!flush && latestRequestRef.current?.id === currentRequest.id) {
+                            latestRequestRef.current = fresh;
+                        }
+                    }
+                } catch (e) {
+                    console.warn("Pre-save fresh base fetch failed, falling back to cached server state:", e);
+                }
+            }
+
             const updates: Partial<InspectionRequest> & { id: string } = {
-                id: currentRequest.id,
+                id: baseRequest.id,
                 updated_at: new Date().toISOString()
             };
 
-            if (finalStatus) updates.status = finalStatus;
-            
-            // Merge Activity Log
-            const serverActivityLog = currentRequest.activity_log || [];
-            const localActivityLog = finalActivityLog || [];
-            const newLogs = localActivityLog.filter(localLog => !serverActivityLog.some(serverLog => serverLog.id === localLog.id));
-            
-            if (newLogs.length > 0) {
-                 updates.activity_log = [...newLogs, ...serverActivityLog];
-            } else if (overrides?.activityLog) {
-                 updates.activity_log = [...newLogs, ...serverActivityLog];
+            if (finalStatus && finalStatus !== baseRequest.status) {
+                updates.status = finalStatus;
             }
 
-            // --- SMART MERGE: Server State + Local State ---
-            if (currentLoadedTabs.has('general')) {
-                const cleanedGeneral = clean(uploadedGeneralNotes) as Note[];
-                if (cleanedGeneral.length === 0 && (currentRequest.general_notes || []).length > 0 && deletedNoteIdsRef.current.size === 0 && !overrides) {
-                    console.warn("performSave safety guard: prevent wiping server general_notes with empty array");
-                } else {
+            // Merge Activity Log cleanly onto server base
+            const serverActivityLog = baseRequest.activity_log || [];
+            const localActivityLog = finalActivityLog || [];
+            const newLogs = localActivityLog.filter(localLog => !serverActivityLog.some(serverLog => serverLog.id === localLog.id));
+            if (newLogs.length > 0) {
+                updates.activity_log = [...newLogs, ...serverActivityLog];
+            } else if (overrides?.activityLog && cleanDataForComparison(overrides.activityLog) !== cleanDataForComparison(serverActivityLog)) {
+                updates.activity_log = [...newLogs, ...serverActivityLog];
+            }
+
+            // --- INTENT-BASED MERGE: Server Base + Local Pending Upserts & Deletes ---
+            const uploadedNoteIdSnapshot = new Set<string>();
+            const uploadedFindingIdSnapshot = new Set<string>();
+
+            if (currentLoadedTabs.has('general') && isGeneralDirty) {
+                const baseGeneral = [...(baseRequest.general_notes || [])];
+                const mergedGeneral: Note[] = [];
+
+                baseGeneral.forEach(sn => {
+                    if (deletedNoteIdSet.has(sn.id)) return;
+                    const pending = activeNoteUpserts.get(sn.id);
+                    if (pending) {
+                        if (pending.sectionId === 'general') {
+                            const matchedUpload = uploadedGeneralNotes.find(u => u.id === sn.id) || pending.note;
+                            mergedGeneral.push(matchedUpload);
+                            uploadedNoteIdSnapshot.add(sn.id);
+                        }
+                        // If pending.sectionId !== 'general', it was moved out of general notes -> omit from general
+                        return;
+                    }
+                    const localUnsaved = uploadedGeneralNotes.find(ln => ln.id === sn.id && (ln.status === 'saving' || ln.status === 'error'));
+                    if (localUnsaved) {
+                        mergedGeneral.push(localUnsaved);
+                        uploadedNoteIdSnapshot.add(sn.id);
+                    } else {
+                        mergedGeneral.push(sn);
+                    }
+                });
+
+                // Append newly created/moved-in local general notes
+                activeNoteUpserts.forEach((entry, id) => {
+                    if (entry.sectionId === 'general' && !deletedNoteIdSet.has(id) && !mergedGeneral.some(n => n.id === id)) {
+                        const matchedUpload = uploadedGeneralNotes.find(u => u.id === id) || entry.note;
+                        mergedGeneral.push(matchedUpload);
+                        uploadedNoteIdSnapshot.add(id);
+                    }
+                });
+                uploadedGeneralNotes.forEach(ln => {
+                    if ((ln.status === 'saving' || ln.status === 'error') && !deletedNoteIdSet.has(ln.id) && !mergedGeneral.some(n => n.id === ln.id)) {
+                        mergedGeneral.push(ln);
+                        uploadedNoteIdSnapshot.add(ln.id);
+                    }
+                });
+
+                // Apply explicit reorder if user just reordered General Notes
+                let orderedGeneral = mergedGeneral;
+                if (activeReorderSection === 'general') {
+                    const localOrderIds = uploadedGeneralNotes.map(n => n.id);
+                    const byId = new Map(mergedGeneral.map(n => [n.id, n]));
+                    const reordered: Note[] = [];
+                    localOrderIds.forEach(id => {
+                        const found = byId.get(id);
+                        if (found) {
+                            reordered.push(found);
+                            byId.delete(id);
+                        }
+                    });
+                    byId.forEach(n => reordered.push(n));
+                    orderedGeneral = reordered;
+                }
+
+                const cleanedGeneral = clean(orderedGeneral) as Note[];
+                if (cleanDataForComparison(cleanedGeneral) !== cleanDataForComparison(baseRequest.general_notes || [])) {
                     updates.general_notes = cleanedGeneral;
                 }
             }
 
-            if (currentLoadedTabs.has('categories')) {
-                const serverCategoryNotes = currentRequest.category_notes || {};
-                const mergedCategoryNotes: Record<string, Note[]> = { ...serverCategoryNotes };
-                
-                for (const catId in uploadedCategoryNotes) {
-                    mergedCategoryNotes[catId] = uploadedCategoryNotes[catId];
-                }
-                const cleanedCategories = cleanCategoryNotes(mergedCategoryNotes);
-                const serverCatCount = Object.values(serverCategoryNotes).reduce((acc: number, arr: any) => acc + (arr?.length || 0), 0);
-                const localCatCount = Object.values(cleanedCategories).reduce((acc: number, arr: any) => acc + (arr?.length || 0), 0);
+            if (currentLoadedTabs.has('categories') && isCategoryNotesDirty) {
+                const baseCategoryNotes = baseRequest.category_notes || {};
+                const mergedCategoryNotes: Record<string, Note[]> = {};
 
-                if (localCatCount === 0 && serverCatCount > 0 && deletedNoteIdsRef.current.size === 0 && !overrides) {
-                    console.warn("performSave safety guard: prevent wiping server category_notes with empty object");
-                } else {
+                const allCatIds = new Set<string>([
+                    ...Object.keys(baseCategoryNotes),
+                    ...Object.keys(uploadedCategoryNotes),
+                ]);
+                activeNoteUpserts.forEach(entry => {
+                    if (entry.sectionId !== 'general') allCatIds.add(entry.sectionId);
+                });
+
+                allCatIds.forEach(catId => {
+                    const baseList = baseCategoryNotes[catId] || [];
+                    const localList = uploadedCategoryNotes[catId] || [];
+                    const mergedList: Note[] = [];
+
+                    baseList.forEach(sn => {
+                        if (deletedNoteIdSet.has(sn.id)) return;
+                        const pending = activeNoteUpserts.get(sn.id);
+                        if (pending) {
+                            if (pending.sectionId === catId) {
+                                const matchedUpload = localList.find(u => u.id === sn.id) || pending.note;
+                                mergedList.push(matchedUpload);
+                                uploadedNoteIdSnapshot.add(sn.id);
+                            }
+                            return;
+                        }
+                        const localUnsaved = localList.find(ln => ln.id === sn.id && (ln.status === 'saving' || ln.status === 'error'));
+                        if (localUnsaved) {
+                            mergedList.push(localUnsaved);
+                            uploadedNoteIdSnapshot.add(sn.id);
+                        } else {
+                            mergedList.push(sn);
+                        }
+                    });
+
+                    // Append newly created/moved-in local notes for this category
+                    activeNoteUpserts.forEach((entry, id) => {
+                        if (entry.sectionId === catId && !deletedNoteIdSet.has(id) && !mergedList.some(n => n.id === id)) {
+                            const matchedUpload = localList.find(u => u.id === id) || entry.note;
+                            mergedList.push(matchedUpload);
+                            uploadedNoteIdSnapshot.add(id);
+                        }
+                    });
+                    localList.forEach(ln => {
+                        if ((ln.status === 'saving' || ln.status === 'error') && !deletedNoteIdSet.has(ln.id) && !mergedList.some(n => n.id === ln.id)) {
+                            mergedList.push(ln);
+                            uploadedNoteIdSnapshot.add(ln.id);
+                        }
+                    });
+
+                    // Apply explicit reorder if user just reordered this category
+                    let finalList = mergedList;
+                    if (activeReorderSection === catId) {
+                        const localOrderIds = localList.map(n => n.id);
+                        const byId = new Map(mergedList.map(n => [n.id, n]));
+                        const reordered: Note[] = [];
+                        localOrderIds.forEach(id => {
+                            const found = byId.get(id);
+                            if (found) {
+                                reordered.push(found);
+                                byId.delete(id);
+                            }
+                        });
+                        byId.forEach(n => reordered.push(n));
+                        finalList = reordered;
+                    }
+
+                    if (finalList.length > 0) {
+                        mergedCategoryNotes[catId] = finalList;
+                    }
+                });
+
+                const cleanedCategories = cleanCategoryNotes(mergedCategoryNotes);
+                if (cleanDataForComparison(cleanedCategories) !== cleanDataForComparison(baseRequest.category_notes || {})) {
                     updates.category_notes = cleanedCategories;
                 }
+            }
 
-                // Merge Findings: merge server findings (excluding locally deleted) with ALL localFindings
-                // so previously saved findings are never dropped even if currentRequest.structured_findings was stale.
-                const serverFindings = (currentRequest.structured_findings || []).filter(
-                    f => !deletedFindingIdsRef.current.has(f.findingId) && !overrides?.deletedFindingIds?.includes(f.findingId)
-                );
+            if (currentLoadedTabs.has('categories') && isFindingsDirty) {
                 const mergedFindingsMap = new Map<string, StructuredFinding>();
-                serverFindings.forEach(f => mergedFindingsMap.set(f.findingId, f));
-                localFindings.forEach(f => {
-                    if (!deletedFindingIdsRef.current.has(f.findingId) && !overrides?.deletedFindingIds?.includes(f.findingId)) {
+                (baseRequest.structured_findings || []).forEach(f => {
+                    if (!deletedFindingIdSet.has(f.findingId)) {
                         mergedFindingsMap.set(f.findingId, f);
+                    }
+                });
+
+                // Apply ONLY local pending finding upserts & genuinely unsaved local findings
+                // (never re-merge old already-saved findings that another device deleted)
+                activeFindingUpserts.forEach((entry, fid) => {
+                    if (!deletedFindingIdSet.has(fid)) {
+                        const localOverride = localFindings.find(f => f.findingId === fid) || entry.finding;
+                        mergedFindingsMap.set(fid, localOverride);
+                        uploadedFindingIdSnapshot.add(fid);
+                    }
+                });
+                localFindings.forEach(f => {
+                    if ((f.status === 'saving' || f.status === 'error') && !deletedFindingIdSet.has(f.findingId)) {
+                        mergedFindingsMap.set(f.findingId, f);
+                        uploadedFindingIdSnapshot.add(f.findingId);
                     }
                 });
 
@@ -831,29 +1150,20 @@ export const FillRequest: React.FC = () => {
                 }
 
                 const cleanedFindings = clean(Array.from(mergedFindingsMap.values())) as StructuredFinding[];
-                if (
-                    cleanedFindings.length === 0 &&
-                    (currentRequest.structured_findings || []).length > 0 &&
-                    deletedFindingIdsRef.current.size === 0 &&
-                    !overrides?.deletedFindingIds?.length
-                ) {
-                    console.warn("performSave safety guard: prevent wiping server structured_findings with empty array");
-                } else {
+                if (cleanDataForComparison(cleanedFindings) !== cleanDataForComparison(baseRequest.structured_findings || [])) {
                     updates.structured_findings = cleanedFindings;
                 }
-                
-                updates.voice_memos = cleanVoiceMemos(localVoiceMemos); 
             }
 
-            // Avoid unnecessary network calls if no actual data changed
-            const hasStatusChange = !!(finalStatus && finalStatus !== currentRequest.status);
-            const hasGeneralChange = currentLoadedTabs.has('general') && updates.general_notes !== undefined && cleanDataForComparison(updates.general_notes) !== cleanDataForComparison(currentRequest.general_notes || []);
-            const hasCategoryChange = currentLoadedTabs.has('categories') && (
-                (updates.category_notes !== undefined && cleanDataForComparison(updates.category_notes) !== cleanDataForComparison(currentRequest.category_notes || {})) ||
-                (updates.structured_findings !== undefined && cleanDataForComparison(updates.structured_findings) !== cleanDataForComparison(currentRequest.structured_findings || [])) ||
-                cleanDataForComparison(updates.voice_memos) !== cleanDataForComparison(currentRequest.voice_memos || {})
-            );
-            const hasLogChange = (newLogs.length > 0) || !!overrides?.activityLog;
+            const cleanedLocalVoice = cleanVoiceMemos(localVoiceMemos);
+            if (currentLoadedTabs.has('categories') && cleanDataForComparison(cleanedLocalVoice) !== cleanDataForComparison(baseRequest.voice_memos || {})) {
+                updates.voice_memos = cleanedLocalVoice;
+            }
+
+            const hasStatusChange = updates.status !== undefined;
+            const hasGeneralChange = updates.general_notes !== undefined;
+            const hasCategoryChange = updates.category_notes !== undefined || updates.structured_findings !== undefined || updates.voice_memos !== undefined;
+            const hasLogChange = updates.activity_log !== undefined;
 
             const isItemUploadedMatch = <T extends { status?: 'saving' | 'saved' | 'error' }>(item: T, uploaded: T | undefined): boolean => {
                 if (!uploaded) return false;
@@ -876,8 +1186,39 @@ export const FillRequest: React.FC = () => {
                 });
             };
 
-            if (!hasStatusChange && !hasGeneralChange && !hasCategoryChange && !hasLogChange && !overrides?.deletedFindingIds?.length) {
-                if (isMounted.current && !overrides?.skipStateUpdate && latestRequestRef.current?.id === currentRequest.id) {
+            if (!hasStatusChange && !hasGeneralChange && !hasCategoryChange && !hasLogChange) {
+                if (!flush) {
+                    uploadedNoteIdSnapshot.forEach(id => {
+                        const entry = pendingNoteUpsertsRef.current.get(id);
+                        if (entry && entry.ts <= saveSnapshotTs) pendingNoteUpsertsRef.current.delete(id);
+                    });
+                    uploadedFindingIdSnapshot.forEach(fid => {
+                        const entry = pendingFindingUpsertsRef.current.get(fid);
+                        if (entry && entry.ts <= saveSnapshotTs) pendingFindingUpsertsRef.current.delete(fid);
+                    });
+                    if (dirtyReorderSectionRef.current === activeReorderSection) {
+                        dirtyReorderSectionRef.current = null;
+                    }
+                }
+                if (isMounted.current && !overrides?.skipStateUpdate && !flush && latestRequestRef.current?.id === baseRequest.id) {
+                    if (currentLoadedTabs.has('general')) {
+                        const nextGen = markMatchedItemsSaved(inspectionDataRef.current.generalNotes, uploadedGeneralNotes);
+                        inspectionDataRef.current.generalNotes = nextGen;
+                        setGeneralNotes(prev => markMatchedItemsSaved(prev, uploadedGeneralNotes));
+                    }
+                    if (currentLoadedTabs.has('categories')) {
+                        const nextFind = markMatchedItemsSaved(inspectionDataRef.current.structuredFindings, localFindings, 'findingId' as keyof StructuredFinding);
+                        inspectionDataRef.current.structuredFindings = nextFind;
+                        setStructuredFindings(prev => markMatchedItemsSaved(prev, localFindings, 'findingId' as keyof StructuredFinding));
+                        setCategoryNotes(prev => {
+                            const newMap = { ...prev };
+                            for (const key in newMap) {
+                                newMap[key] = markMatchedItemsSaved(newMap[key], uploadedCategoryNotes[key] || []);
+                            }
+                            inspectionDataRef.current.categoryNotes = newMap;
+                            return newMap;
+                        });
+                    }
                     setHasUnsavedChanges(false);
                     hasUnsavedChangesRef.current = false;
                 }
@@ -890,9 +1231,45 @@ export const FillRequest: React.FC = () => {
             try {
                 await updateRequest(updates);
 
-                // Keep latestRequestRef immediately up to date for any queued sequential save
-                if (latestRequestRef.current?.id === currentRequest.id) {
-                    latestRequestRef.current = { ...currentRequest, ...updates } as InspectionRequest;
+                const savedServerSnapshot = { ...baseRequest, ...updates } as InspectionRequest;
+
+                if (flush) return;
+
+                if (latestRequestRef.current?.id === baseRequest.id) {
+                    latestRequestRef.current = savedServerSnapshot;
+                }
+
+                // Clear pending upsert intents that were covered by this save;
+                // hold short 5s WAL-echo protection until Postgres WAL confirms them.
+                const confirmedAt = Date.now();
+                uploadedNoteIdSnapshot.forEach(id => {
+                    const entry = pendingNoteUpsertsRef.current.get(id);
+                    if (entry && entry.ts <= saveSnapshotTs) {
+                        pendingNoteUpsertsRef.current.delete(id);
+                        recentlyAddedNoteIdsRef.current.set(id, confirmedAt);
+                    }
+                });
+                uploadedFindingIdSnapshot.forEach(fid => {
+                    const entry = pendingFindingUpsertsRef.current.get(fid);
+                    if (entry && entry.ts <= saveSnapshotTs) {
+                        pendingFindingUpsertsRef.current.delete(fid);
+                        recentlyAddedFindingIdsRef.current.set(fid, confirmedAt);
+                    }
+                });
+                deletedNoteIdSet.forEach(id => {
+                    const delEntry = pendingNoteDeletesRef.current.get(id);
+                    if (delEntry) {
+                        pendingNoteDeletesRef.current.set(id, { ...delEntry, saved: true, savedAt: confirmedAt });
+                    }
+                });
+                deletedFindingIdSet.forEach(fid => {
+                    const delEntry = pendingFindingDeletesRef.current.get(fid);
+                    if (delEntry) {
+                        pendingFindingDeletesRef.current.set(fid, { ...delEntry, saved: true, savedAt: confirmedAt });
+                    }
+                });
+                if (dirtyReorderSectionRef.current === activeReorderSection) {
+                    dirtyReorderSectionRef.current = null;
                 }
 
                 // Update inspectionDataRef synchronously for any queued save
@@ -909,11 +1286,13 @@ export const FillRequest: React.FC = () => {
                 }
 
                 const stillHasUnsaved =
+                    pendingNoteUpsertsRef.current.size > 0 ||
+                    pendingFindingUpsertsRef.current.size > 0 ||
                     inspectionDataRef.current.generalNotes.some(n => n.status === 'saving' || n.status === 'error') ||
                     inspectionDataRef.current.structuredFindings.some(f => f.status === 'saving' || f.status === 'error') ||
                     Object.values(inspectionDataRef.current.categoryNotes).some(arr => (arr || []).some(n => n.status === 'saving' || n.status === 'error'));
 
-                if (isMounted.current && !overrides?.skipStateUpdate && latestRequestRef.current?.id === currentRequest.id) {
+                if (isMounted.current && !overrides?.skipStateUpdate && latestRequestRef.current?.id === baseRequest.id) {
                     if (currentLoadedTabs.has('general')) {
                         setGeneralNotes(prev => markMatchedItemsSaved(prev, uploadedGeneralNotes));
                     }
@@ -926,6 +1305,12 @@ export const FillRequest: React.FC = () => {
                             }
                             return newMap;
                         });
+                    }
+
+                    // If we pulled a fresh collaborative base from DB during active multi-user editing,
+                    // also reconcile any peer updates into local state right away.
+                    if (fetchedFreshBase && handleServerUpdateRef.current) {
+                        handleServerUpdateRef.current(savedServerSnapshot, { skipContextSync: true });
                     }
 
                     if (stillHasUnsaved) {
@@ -943,12 +1328,25 @@ export const FillRequest: React.FC = () => {
 
             } catch (error) {
                 console.error("Failed to auto-save request:", error);
-                if (isMounted.current && !overrides?.skipStateUpdate && latestRequestRef.current?.id === currentRequest.id) {
+                if (isMounted.current && !overrides?.skipStateUpdate && !flush && latestRequestRef.current?.id === baseRequest.id) {
                     const toError = <T extends { status?: 'saving' | 'saved' | 'error' }>(items: T[]): T[] => items.map(item => item.status === 'saving' ? { ...item, status: 'error' } : item);
 
-                    setGeneralNotes(prev => toError(prev));
-                    setStructuredFindings(prev => toError(prev));
-                    setCategoryNotes(prev => { const newMap = { ...prev }; for (const key in newMap) { newMap[key] = toError(newMap[key]); } return newMap; });
+                    setGeneralNotes(prev => {
+                        const next = toError(prev);
+                        inspectionDataRef.current.generalNotes = next;
+                        return next;
+                    });
+                    setStructuredFindings(prev => {
+                        const next = toError(prev);
+                        inspectionDataRef.current.structuredFindings = next;
+                        return next;
+                    });
+                    setCategoryNotes(prev => {
+                        const newMap = { ...prev };
+                        for (const key in newMap) { newMap[key] = toError(newMap[key]); }
+                        inspectionDataRef.current.categoryNotes = newMap;
+                        return newMap;
+                    });
                     setHasUnsavedChanges(true);
                     hasUnsavedChangesRef.current = true;
                 }
@@ -972,7 +1370,7 @@ export const FillRequest: React.FC = () => {
                 activeSavePromiseRef.current = null;
             }
         }
-    }, [updateRequest, trackDataTransfer, setHasUnsavedChanges, uploadImage]);
+    }, [updateRequest, fetchFullRequestForSave, trackDataTransfer, setHasUnsavedChanges, uploadImage]);
 
     useEffect(() => {
         performSaveRef.current = performSave;
@@ -1024,16 +1422,42 @@ export const FillRequest: React.FC = () => {
         inspectionDataRef.current = { generalNotes, categoryNotes, structuredFindings, voiceMemos, activityLog };
     }, [generalNotes, categoryNotes, structuredFindings, voiceMemos, activityLog]);
 
-    const handleServerUpdate = useCallback((serverRequest: InspectionRequest) => {
-        // Update root request fields (status, inspection_type_id, etc.) in global state immediately
-        if (serverRequest && serverRequest.id) {
+    const handleServerUpdateRef = useRef<((serverRequest: InspectionRequest, options?: { skipContextSync?: boolean }) => void) | null>(null);
+
+    const handleServerUpdate = useCallback((serverRequest: InspectionRequest, options?: { skipContextSync?: boolean }) => {
+        if (!serverRequest || !serverRequest.id) return;
+
+        // Keep latestRequestRef immediately up-to-date (preserving content fields if lean broadcast omitted them)
+        const prevLatest = latestRequestRef.current;
+        if (!prevLatest || prevLatest.id === serverRequest.id) {
+            latestRequestRef.current = prevLatest
+                ? {
+                    ...prevLatest,
+                    ...serverRequest,
+                    general_notes: serverRequest.general_notes ?? prevLatest.general_notes,
+                    category_notes: serverRequest.category_notes ?? prevLatest.category_notes,
+                    structured_findings: serverRequest.structured_findings ?? prevLatest.structured_findings,
+                    voice_memos: serverRequest.voice_memos ?? prevLatest.voice_memos,
+                    activity_log: serverRequest.activity_log ?? prevLatest.activity_log,
+                }
+                : serverRequest;
+        }
+
+        // Update root & content fields in global state when triggered from direct channel or fetch
+        if (!options?.skipContextSync) {
             setRequests(prev => {
                 const existing = prev.find(r => r.id === serverRequest.id);
-                if (existing && existing.updated_at === serverRequest.updated_at && existing.status === serverRequest.status) {
+                if (
+                    existing &&
+                    existing.updated_at === serverRequest.updated_at &&
+                    existing.status === serverRequest.status &&
+                    existing.general_notes === serverRequest.general_notes &&
+                    existing.category_notes === serverRequest.category_notes &&
+                    existing.structured_findings === serverRequest.structured_findings
+                ) {
                     return prev;
                 }
-                const exists = !!existing;
-                if (exists) {
+                if (existing) {
                     return prev.map(r => r.id === serverRequest.id ? { ...r, ...serverRequest } : r);
                 }
                 return [serverRequest, ...prev];
@@ -1041,157 +1465,244 @@ export const FillRequest: React.FC = () => {
             setSearchedRequests(prev => {
                 if (!prev) return null;
                 const existing = prev.find(r => r.id === serverRequest.id);
-                if (existing && existing.updated_at === serverRequest.updated_at && existing.status === serverRequest.status) {
+                if (
+                    existing &&
+                    existing.updated_at === serverRequest.updated_at &&
+                    existing.status === serverRequest.status &&
+                    existing.general_notes === serverRequest.general_notes &&
+                    existing.category_notes === serverRequest.category_notes &&
+                    existing.structured_findings === serverRequest.structured_findings
+                ) {
                     return prev;
                 }
                 return prev.map(r => r.id === serverRequest.id ? { ...r, ...serverRequest } : r);
             });
         }
 
-        // --- PREVENT SYNC WARS: Delay sync if user just interacted ---
-        if (Date.now() - lastInteractionRef.current < 2000) {
+        // Defer UI list replacement ONLY while actively dragging in reorder mode so drag state doesn't jump
+        if (Object.values(reorderModeRef.current).some(Boolean)) {
             pendingServerUpdateRef.current = serverRequest;
             if (syncDelayTimeoutRef.current) clearTimeout(syncDelayTimeoutRef.current);
             syncDelayTimeoutRef.current = window.setTimeout(() => {
-                if (pendingServerUpdateRef.current && isMounted.current) {
+                if (pendingServerUpdateRef.current && isMounted.current && !Object.values(reorderModeRef.current).some(Boolean)) {
                     const pending = pendingServerUpdateRef.current;
                     pendingServerUpdateRef.current = null;
-                    handleServerUpdate(pending);
+                    handleServerUpdate(pending, { skipContextSync: true });
                 }
-            }, 2100);
+            }, 1500);
             return;
         }
 
-        const cleanDataForComparison = (data: any) => JSON.stringify(data, (key, value) =>
+        const cleanForSyncCompare = (data: any) => JSON.stringify(data, (key, value) =>
             ['status', 'localFile', 'localBlob', 'isTranscribing', 'isEditingTranscription', 'originalText', 'translations', 'displayTranslation'].includes(key) ? undefined : value
         );
 
         const now = Date.now();
-        // Prune expired tracking entries
+        // Prune expired tracking entries (short 6s window for confirmed WAL echo protection)
         recentlyAddedNoteIdsRef.current.forEach((time, id) => {
-            if (now - time > 30000) recentlyAddedNoteIdsRef.current.delete(id);
+            if (now - time > 6000) recentlyAddedNoteIdsRef.current.delete(id);
         });
         deletedNoteIdsRef.current.forEach((time, id) => {
-            if (now - time > 60000) deletedNoteIdsRef.current.delete(id);
+            if (now - time > 15000) deletedNoteIdsRef.current.delete(id);
+        });
+        pendingNoteDeletesRef.current.forEach((entry, id) => {
+            if ((entry.saved && entry.savedAt && now - entry.savedAt > 8000) || (!entry.saved && now - entry.ts > 60000)) {
+                pendingNoteDeletesRef.current.delete(id);
+                deletedNoteIdsRef.current.delete(id);
+            }
         });
         recentlyAddedFindingIdsRef.current.forEach((time, id) => {
-            if (now - time > 30000) recentlyAddedFindingIdsRef.current.delete(id);
+            if (now - time > 6000) recentlyAddedFindingIdsRef.current.delete(id);
         });
         deletedFindingIdsRef.current.forEach((time, id) => {
-            if (now - time > 60000) deletedFindingIdsRef.current.delete(id);
+            if (now - time > 15000) deletedFindingIdsRef.current.delete(id);
+        });
+        pendingFindingDeletesRef.current.forEach((entry, id) => {
+            if ((entry.saved && entry.savedAt && now - entry.savedAt > 5000) || (!entry.saved && now - entry.ts > 60000)) {
+                pendingFindingDeletesRef.current.delete(id);
+                deletedFindingIdsRef.current.delete(id);
+            }
         });
 
-        // 1. General Notes
+        // 1. General Notes (no blocking empty-array guard!)
         if (serverRequest.general_notes !== undefined && serverRequest.general_notes !== null) {
-            const serverGeneralNotes = (serverRequest.general_notes || []).filter(
-                sn => !deletedNoteIdsRef.current.has(sn.id)
-            );
-            serverGeneralNotes.forEach(sn => {
-                recentlyAddedNoteIdsRef.current.delete(sn.id);
+            const rawServerGeneral = serverRequest.general_notes || [];
+            rawServerGeneral.forEach(sn => {
+                // Once confirmed in server payload, release short WAL protection
+                if (!pendingNoteUpsertsRef.current.has(sn.id)) {
+                    recentlyAddedNoteIdsRef.current.delete(sn.id);
+                }
+                const delEntry = pendingNoteDeletesRef.current.get(sn.id);
+                if (!delEntry) return;
+            });
+            pendingNoteDeletesRef.current.forEach((entry, id) => {
+                // If delete was saved and server now omits it (even if in category), allow clearing later if not in category either
+                if (entry.saved && !rawServerGeneral.some(sn => sn.id === id) && !Object.values(serverRequest.category_notes || {}).some(arr => (arr || []).some(sn => sn.id === id))) {
+                    pendingNoteDeletesRef.current.delete(id);
+                    deletedNoteIdsRef.current.delete(id);
+                }
+            });
+
+            const serverGeneralNotes: Note[] = [];
+            rawServerGeneral.forEach(sn => {
+                if (pendingNoteDeletesRef.current.has(sn.id) || deletedNoteIdsRef.current.has(sn.id)) return;
+                const pending = pendingNoteUpsertsRef.current.get(sn.id);
+                if (pending) {
+                    if (pending.sectionId === 'general') {
+                        serverGeneralNotes.push(pending.note);
+                    }
+                    // If moved out of general locally, omit here
+                    return;
+                }
+                serverGeneralNotes.push({ ...sn, status: 'saved' });
             });
 
             setGeneralNotes(prev => {
-                // Safety guard: If server notes is empty but we have local notes and none were deleted locally:
-                if (serverGeneralNotes.length === 0 && prev.length > 0 && deletedNoteIdsRef.current.size === 0) {
-                    return prev;
-                }
-
                 const merged = [...serverGeneralNotes];
+                // Keep locally unsaved/pending-upsert/recently-saved notes not yet in server payload
+                pendingNoteUpsertsRef.current.forEach((entry, id) => {
+                    if (entry.sectionId === 'general' && !pendingNoteDeletesRef.current.has(id) && !merged.some(sn => sn.id === id)) {
+                        merged.push(entry.note);
+                    }
+                });
                 prev.forEach(localNote => {
-                    if (deletedNoteIdsRef.current.has(localNote.id)) return;
+                    if (pendingNoteDeletesRef.current.has(localNote.id) || deletedNoteIdsRef.current.has(localNote.id)) return;
+                    const pending = pendingNoteUpsertsRef.current.get(localNote.id);
+                    if (pending && pending.sectionId !== 'general') return;
                     if (merged.some(sn => sn.id === localNote.id)) return;
 
                     const isUnsaved = localNote.status === 'saving' || localNote.status === 'error';
-                    const isRecentlyAddedLocally = recentlyAddedNoteIdsRef.current.has(localNote.id);
-
-                    if (isUnsaved || isRecentlyAddedLocally) {
+                    const isRecentlySaved = recentlyAddedNoteIdsRef.current.has(localNote.id);
+                    if (isUnsaved || isRecentlySaved) {
                         merged.push(localNote);
                     }
                 });
 
-                if (cleanDataForComparison(merged) !== cleanDataForComparison(prev)) return merged;
+                if (cleanForSyncCompare(merged) !== cleanForSyncCompare(prev)) {
+                    inspectionDataRef.current.generalNotes = merged;
+                    return merged;
+                }
                 return prev;
             });
         }
 
-        // 2. Category Notes
+        // 2. Category Notes (no blocking empty-object guard!)
         if (serverRequest.category_notes !== undefined && serverRequest.category_notes !== null) {
             const serverCategoryNotes = serverRequest.category_notes || {};
             const cleanedServerCatNotes: Record<string, Note[]> = {};
+
             Object.keys(serverCategoryNotes).forEach(catId => {
-                cleanedServerCatNotes[catId] = (serverCategoryNotes[catId] || []).filter(
-                    sn => !deletedNoteIdsRef.current.has(sn.id)
-                );
-                cleanedServerCatNotes[catId].forEach(sn => {
-                    recentlyAddedNoteIdsRef.current.delete(sn.id);
+                const list: Note[] = [];
+                (serverCategoryNotes[catId] || []).forEach(sn => {
+                    if (!pendingNoteUpsertsRef.current.has(sn.id)) {
+                        recentlyAddedNoteIdsRef.current.delete(sn.id);
+                    }
+                    if (pendingNoteDeletesRef.current.has(sn.id) || deletedNoteIdsRef.current.has(sn.id)) return;
+                    const pending = pendingNoteUpsertsRef.current.get(sn.id);
+                    if (pending) {
+                        if (pending.sectionId === catId) {
+                            list.push(pending.note);
+                        }
+                        return;
+                    }
+                    list.push({ ...sn, status: 'saved' });
                 });
+                cleanedServerCatNotes[catId] = list;
             });
 
             setCategoryNotes(prev => {
-                const prevCount = Object.values(prev).reduce((acc, arr) => acc + (arr?.length || 0), 0);
-                const serverCount = Object.values(cleanedServerCatNotes).reduce((acc, arr) => acc + (arr?.length || 0), 0);
-                if (serverCount === 0 && prevCount > 0 && deletedNoteIdsRef.current.size === 0) {
-                    return prev;
-                }
-
                 const newMap: Record<string, Note[]> = {};
                 Object.keys(cleanedServerCatNotes).forEach(catId => {
                     newMap[catId] = [...(cleanedServerCatNotes[catId] || [])];
                 });
 
+                // Add any pending upserts for categories (including newly created/moved-in)
+                pendingNoteUpsertsRef.current.forEach((entry, id) => {
+                    if (entry.sectionId !== 'general' && !pendingNoteDeletesRef.current.has(id)) {
+                        if (!newMap[entry.sectionId]) newMap[entry.sectionId] = [];
+                        if (!newMap[entry.sectionId].some(sn => sn.id === id)) {
+                            newMap[entry.sectionId].push(entry.note);
+                        }
+                    }
+                });
+
                 Object.keys(prev).forEach(catId => {
                     const localNotes = prev[catId] || [];
-                    if (!newMap[catId]) newMap[catId] = [];
-
                     localNotes.forEach(localNote => {
-                        if (deletedNoteIdsRef.current.has(localNote.id)) return;
-                        if (newMap[catId].some(sn => sn.id === localNote.id)) return;
+                        if (pendingNoteDeletesRef.current.has(localNote.id) || deletedNoteIdsRef.current.has(localNote.id)) return;
+                        const pending = pendingNoteUpsertsRef.current.get(localNote.id);
+                        if (pending && pending.sectionId !== catId) return;
+                        if (newMap[catId]?.some(sn => sn.id === localNote.id)) return;
 
                         const isUnsaved = localNote.status === 'saving' || localNote.status === 'error';
-                        const isRecentlyAddedLocally = recentlyAddedNoteIdsRef.current.has(localNote.id);
-
-                        if (isUnsaved || isRecentlyAddedLocally) {
+                        const isRecentlySaved = recentlyAddedNoteIdsRef.current.has(localNote.id);
+                        if (isUnsaved || isRecentlySaved) {
+                            if (!newMap[catId]) newMap[catId] = [];
                             newMap[catId].push(localNote);
                         }
                     });
 
-                    if (newMap[catId].length === 0 && !cleanedServerCatNotes[catId]) {
+                    if (newMap[catId] && newMap[catId].length === 0 && !cleanedServerCatNotes[catId]?.length) {
                         delete newMap[catId];
                     }
                 });
 
-                if (cleanDataForComparison(newMap) !== cleanDataForComparison(prev)) return newMap;
-                return newMap;
+                if (cleanForSyncCompare(newMap) !== cleanForSyncCompare(prev)) {
+                    inspectionDataRef.current.categoryNotes = newMap;
+                    return newMap;
+                }
+                return prev;
             });
         }
 
-        // 3. Findings
+        // 3. Structured Findings (no blocking empty-array guard + clear WAL protection on server confirmation!)
         if (serverRequest.structured_findings !== undefined && serverRequest.structured_findings !== null) {
-            const serverFindings = (serverRequest.structured_findings || []).filter(
-                sf => !deletedFindingIdsRef.current.has(sf.findingId)
-            );
-            setStructuredFindings(prev => {
-                if (serverFindings.length === 0 && prev.length > 0 && deletedFindingIdsRef.current.size === 0) {
-                    return prev;
-                }
+            const rawServerFindings = serverRequest.structured_findings || [];
 
+            // Clear confirmed deletions when server payload no longer contains them (allows fast delete-then-readd!)
+            pendingFindingDeletesRef.current.forEach((entry, fid) => {
+                if (entry.saved && !rawServerFindings.some(sf => sf.findingId === fid)) {
+                    pendingFindingDeletesRef.current.delete(fid);
+                    deletedFindingIdsRef.current.delete(fid);
+                }
+            });
+
+            const serverFindings: StructuredFinding[] = [];
+            rawServerFindings.forEach(sf => {
+                if (!pendingFindingUpsertsRef.current.has(sf.findingId)) {
+                    recentlyAddedFindingIdsRef.current.delete(sf.findingId);
+                }
+                if (pendingFindingDeletesRef.current.has(sf.findingId) || deletedFindingIdsRef.current.has(sf.findingId)) return;
+                const pending = pendingFindingUpsertsRef.current.get(sf.findingId);
+                serverFindings.push(pending ? pending.finding : { ...sf, status: 'saved' });
+            });
+
+            setStructuredFindings(prev => {
                 const mergedMap = new Map<string, StructuredFinding>();
-                serverFindings.forEach(f => mergedMap.set(f.findingId, { ...f, status: 'saved' }));
+                serverFindings.forEach(f => mergedMap.set(f.findingId, f));
+
+                pendingFindingUpsertsRef.current.forEach((entry, fid) => {
+                    if (!pendingFindingDeletesRef.current.has(fid) && !mergedMap.has(fid)) {
+                        mergedMap.set(fid, entry.finding);
+                    }
+                });
 
                 prev.forEach(localFinding => {
-                    if (deletedFindingIdsRef.current.has(localFinding.findingId)) return;
+                    if (pendingFindingDeletesRef.current.has(localFinding.findingId) || deletedFindingIdsRef.current.has(localFinding.findingId)) return;
+                    if (mergedMap.has(localFinding.findingId)) return;
 
                     const isUnsaved = localFinding.status === 'error' || localFinding.status === 'saving';
-                    const isRecentlyAddedLocally = recentlyAddedFindingIdsRef.current.has(localFinding.findingId);
-
-                    if (isUnsaved || isRecentlyAddedLocally) {
+                    const isRecentlySaved = recentlyAddedFindingIdsRef.current.has(localFinding.findingId);
+                    if (isUnsaved || isRecentlySaved) {
                         mergedMap.set(localFinding.findingId, localFinding);
                     }
                 });
 
                 const newArr = Array.from(mergedMap.values());
-                // @ts-ignore
-                if (cleanDataForComparison(newArr) !== cleanDataForComparison(prev)) return newArr;
+                if (cleanForSyncCompare(newArr) !== cleanForSyncCompare(prev)) {
+                    inspectionDataRef.current.structuredFindings = newArr;
+                    return newArr;
+                }
                 return prev;
             });
         }
@@ -1199,8 +1710,10 @@ export const FillRequest: React.FC = () => {
         // 4. Voice Memos
         if (serverRequest.voice_memos !== undefined && serverRequest.voice_memos !== null) {
             setVoiceMemos(prev => {
-                if (cleanDataForComparison(serverRequest.voice_memos) !== cleanDataForComparison(prev)) {
-                    return serverRequest.voice_memos || {};
+                if (cleanForSyncCompare(serverRequest.voice_memos) !== cleanForSyncCompare(prev)) {
+                    const next = serverRequest.voice_memos || {};
+                    inspectionDataRef.current.voiceMemos = next;
+                    return next;
                 }
                 return prev;
             });
@@ -1214,6 +1727,7 @@ export const FillRequest: React.FC = () => {
                     if (serverActivityLog.some(l => l.action === 'مسح سجل النشاط')) {
                         isClearingLogsRef.current = false;
                     }
+                    inspectionDataRef.current.activityLog = serverActivityLog;
                     return serverActivityLog;
                 }
                 const combined = [...serverActivityLog];
@@ -1221,38 +1735,112 @@ export const FillRequest: React.FC = () => {
                     if (!combined.find(sl => sl.id === l.id)) combined.push(l);
                 });
                 combined.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
-                if (JSON.stringify(combined) !== JSON.stringify(prev)) return combined;
+                if (JSON.stringify(combined) !== JSON.stringify(prev)) {
+                    inspectionDataRef.current.activityLog = combined;
+                    return combined;
+                }
                 return prev;
             });
         }
 
     }, [setRequests, setSearchedRequests]);
 
-    // --- REALTIME SUBSCRIPTION ---
     useEffect(() => {
-        if (!request?.id) return;
+        handleServerUpdateRef.current = handleServerUpdate;
+    }, [handleServerUpdate]);
+
+    // --- REALTIME SUBSCRIPTION WITH PRESENCE & AUTO-RECONNECT ---
+    const requestIdForRealtime = request?.id;
+    useEffect(() => {
+        if (!requestIdForRealtime) return;
 
         let channel: any = null;
+        let reconnectTimer: number | null = null;
+        let isDisposed = false;
+        const myUserId = authUser?.id || `anon-${Math.random().toString(36).slice(2, 8)}`;
+        const myUserName = authUser?.name || 'موظف';
 
-        const setupChannel = () => {
+        const setupChannel = async () => {
+            if (isDisposed) return;
+
+            try {
+                const { data: { session } } = await supabase.auth.getSession();
+                if (session?.access_token) {
+                    await supabase.realtime.setAuth(session.access_token);
+                }
+            } catch (e) {
+                console.warn('Realtime setAuth warning:', e);
+            }
+            if (isDisposed) return;
+
+            if (channel) {
+                try { await supabase.removeChannel(channel); } catch {}
+                channel = null;
+            }
+
             channel = supabase
-                .channel(`request-${request.id}`)
+                .channel(`request-${requestIdForRealtime}`, {
+                    config: {
+                        presence: { key: myUserId }
+                    }
+                })
                 .on(
                     'postgres_changes',
                     {
                         event: 'UPDATE',
                         schema: 'public',
                         table: 'inspection_requests',
-                        filter: `id=eq.${request.id}`
+                        filter: `id=eq.${requestIdForRealtime}`
                     },
                     (payload) => {
                         const newRequest = payload.new as InspectionRequest;
-                        handleServerUpdate(newRequest);
+                        handleServerUpdateRef.current?.(newRequest);
                     }
                 )
-                .subscribe((status) => {
-                    if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
-                        console.warn(`Request channel ${request.id} status: ${status}`);
+                .on('presence', { event: 'sync' }, () => {
+                    if (!channel || isDisposed) return;
+                    const state = channel.presenceState() as Record<string, any[]>;
+                    const peers = new Map<string, { userId: string; name: string }>();
+                    Object.entries(state).forEach(([key, entries]) => {
+                        const first = entries?.[0];
+                        const peerUserId = first?.userId || key;
+                        if (peerUserId && peerUserId !== myUserId) {
+                            peers.set(peerUserId, {
+                                userId: peerUserId,
+                                name: first?.name || 'موظف آخر'
+                            });
+                        }
+                    });
+                    activePeersOnRequestRef.current = peers;
+                    setActivePeersOnRequest(Array.from(peers.values()));
+                })
+                .subscribe(async (status) => {
+                    if (isDisposed) return;
+                    if (status === 'SUBSCRIBED') {
+                        try {
+                            await channel.track({
+                                userId: myUserId,
+                                name: myUserName,
+                                joined_at: new Date().toISOString()
+                            });
+                        } catch {}
+                    } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+                        console.warn(`Request channel ${requestIdForRealtime} status: ${status}`);
+                        if (!reconnectTimer && !isDisposed) {
+                            reconnectTimer = window.setTimeout(async () => {
+                                reconnectTimer = null;
+                                if (isDisposed) return;
+                                await setupChannel();
+                                if (!isDisposed && isInitialDataLoadedRef.current && fetchAndUpdateSingleRequestRef.current) {
+                                    try {
+                                        const fresh = await fetchAndUpdateSingleRequestRef.current(requestIdForRealtime);
+                                        if (fresh && isMounted.current && !isDisposed) {
+                                            handleServerUpdateRef.current?.(fresh);
+                                        }
+                                    } catch {}
+                                }
+                            }, 3000);
+                        }
                     }
                 });
         };
@@ -1260,30 +1848,42 @@ export const FillRequest: React.FC = () => {
         setupChannel();
 
         return () => {
+            isDisposed = true;
+            if (reconnectTimer) clearTimeout(reconnectTimer);
+            activePeersOnRequestRef.current.clear();
+            setActivePeersOnRequest([]);
             if (channel) {
                 supabase.removeChannel(channel);
             }
         };
-    }, [request?.id, handleServerUpdate]);
+    }, [requestIdForRealtime, authUser?.id, authUser?.name]);
 
-    // --- BROWSER TAB VISIBILITY & FOCUS RESILIENCY ---
+    // --- BROWSER TAB VISIBILITY & FOCUS RESILIENCY (with deduplication & cooldown) ---
     useEffect(() => {
         const handleVisibilityChange = async () => {
-            if (document.visibilityState === 'visible' && selectedRequestId && isInitialDataLoaded) {
-                // 1. If we have unsaved local changes, flush them immediately
-                if (hasUnsavedChangesRef.current) {
-                    performSave();
-                }
+            if (document.visibilityState !== 'visible' || !selectedRequestId || !isInitialDataLoaded) return;
 
-                // 2. Silently fetch the latest state of this request from the server to guarantee freshness
-                try {
-                    const fresh = await fetchAndUpdateSingleRequest(selectedRequestId);
-                    if (fresh && isMounted.current) {
-                        handleServerUpdate(fresh);
-                    }
-                } catch (e) {
-                    console.warn("Visibility re-fetch failed:", e);
+            // Flush unsaved local changes immediately when returning to tab
+            if (hasUnsavedChangesRef.current) {
+                performSave();
+            }
+
+            const now = Date.now();
+            if (isFocusSyncInFlightRef.current || now - lastFocusSyncAtRef.current < 3000) {
+                return;
+            }
+            lastFocusSyncAtRef.current = now;
+            isFocusSyncInFlightRef.current = true;
+
+            try {
+                const fresh = await fetchAndUpdateSingleRequest(selectedRequestId);
+                if (fresh && isMounted.current) {
+                    handleServerUpdate(fresh);
                 }
+            } catch (e) {
+                console.warn("Visibility re-fetch failed:", e);
+            } finally {
+                isFocusSyncInFlightRef.current = false;
             }
         };
 
@@ -1335,11 +1935,15 @@ export const FillRequest: React.FC = () => {
                 let finalCategories = { ...serverCategories };
                 let finalFindings = [...serverFindings];
 
-                // Merge only genuinely unsaved local draft items
+                // Merge only genuinely unsaved local draft items and register them as pending upserts
                 if (draft?.generalNotes) {
                     const unsaved = (draft.generalNotes as Note[]).filter((n: Note) => n.status === 'saving' || n.status === 'error');
                     unsaved.forEach((un: Note) => {
-                        if (!finalGeneral.some(sn => sn.id === un.id)) finalGeneral.push(un);
+                        if (!finalGeneral.some(sn => sn.id === un.id)) {
+                            finalGeneral.push(un);
+                            pendingNoteUpsertsRef.current.set(un.id, { sectionId: 'general', note: un, ts: Date.now() });
+                            recentlyAddedNoteIdsRef.current.set(un.id, Date.now());
+                        }
                     });
                 }
 
@@ -1348,7 +1952,11 @@ export const FillRequest: React.FC = () => {
                         const unsaved = (draft.categoryNotes[catId] as Note[]).filter((n: Note) => n.status === 'saving' || n.status === 'error');
                         if (!finalCategories[catId]) finalCategories[catId] = [];
                         unsaved.forEach((un: Note) => {
-                            if (!finalCategories[catId].some((sn: Note) => sn.id === un.id)) finalCategories[catId].push(un);
+                            if (!finalCategories[catId].some((sn: Note) => sn.id === un.id)) {
+                                finalCategories[catId].push(un);
+                                pendingNoteUpsertsRef.current.set(un.id, { sectionId: catId, note: un, ts: Date.now() });
+                                recentlyAddedNoteIdsRef.current.set(un.id, Date.now());
+                            }
                         });
                     }
                 }
@@ -1358,13 +1966,18 @@ export const FillRequest: React.FC = () => {
                     const findingsMap = new Map();
                     serverFindings.forEach((f: StructuredFinding) => findingsMap.set(f.findingId, f));
                     unsaved.forEach((f: StructuredFinding) => {
-                        recentlyAddedFindingIdsRef.current.set(f.findingId, Date.now());
-                        findingsMap.set(f.findingId, f);
+                        if (!findingsMap.has(f.findingId)) {
+                            recentlyAddedFindingIdsRef.current.set(f.findingId, Date.now());
+                            pendingFindingUpsertsRef.current.set(f.findingId, { finding: f, ts: Date.now() });
+                            findingsMap.set(f.findingId, f);
+                        }
                     });
                     finalFindings = Array.from(findingsMap.values());
                 }
 
                 const hasRestoredUnsaved =
+                    pendingNoteUpsertsRef.current.size > 0 ||
+                    pendingFindingUpsertsRef.current.size > 0 ||
                     finalGeneral.some(n => n.status === 'saving' || n.status === 'error') ||
                     Object.values(finalCategories).some(arr => (arr || []).some(n => n.status === 'saving' || n.status === 'error')) ||
                     finalFindings.some(f => f.status === 'saving' || f.status === 'error');
@@ -1401,6 +2014,7 @@ export const FillRequest: React.FC = () => {
                 hasUnsavedChangesRef.current = hasRestoredUnsaved;
 
                 prevRequestRef.current = serverReq || latestRequestRef.current;
+                if (serverReq) latestRequestRef.current = serverReq;
 
                 if (hasRestoredUnsaved) {
                     window.setTimeout(() => {
@@ -1450,9 +2064,22 @@ export const FillRequest: React.FC = () => {
     // --- BACKGROUND / PROP SYNC EFFECT ---
     useEffect(() => {
         if (!request || !prevRequestRef.current) return;
-        if (request.id === prevRequestRef.current.id && request.updated_at && prevRequestRef.current.updated_at !== request.updated_at) {
+        const prev = prevRequestRef.current;
+        if (request.id !== prev.id) return;
+
+        // Detect changes even if a lean broadcast bumped updated_at before full postgres_changes arrived
+        const hasMetadataOrContentChange =
+            (request.updated_at && prev.updated_at !== request.updated_at) ||
+            prev.status !== request.status ||
+            prev.general_notes !== request.general_notes ||
+            prev.category_notes !== request.category_notes ||
+            prev.structured_findings !== request.structured_findings ||
+            prev.voice_memos !== request.voice_memos ||
+            prev.activity_log !== request.activity_log;
+
+        if (hasMetadataOrContentChange) {
             prevRequestRef.current = request;
-            handleServerUpdate(request);
+            handleServerUpdate(request, { skipContextSync: true });
         }
     }, [request, handleServerUpdate]);
 
@@ -1483,125 +2110,178 @@ export const FillRequest: React.FC = () => {
     const handleAddNote = useCallback(async (noteData: { text: string; file: File | null; color: HighlightColor | null; stage?: 'workshop' | 'field'; isFieldNote?: boolean }) => {
         if (isLocked || !authUser) return;
 
-        // Mark interaction to pause sync
-        lastInteractionRef.current = Date.now();
+        const runAddNote = async () => {
+            // Mark interaction to pause sync
+            lastInteractionRef.current = Date.now();
 
-        const isGeneral = activeTab === 'general-notes'; // Fixed: activeTab
-        const categoryId = isGeneral ? 'general' : activeTab; // Fixed: activeTab
+            const isGeneral = activeTab === 'general-notes';
+            const categoryId = isGeneral ? 'general' : activeTab;
 
-        const noteId = uuidv4();
-        recentlyAddedNoteIdsRef.current.set(noteId, Date.now());
-        deletedNoteIdsRef.current.delete(noteId);
-        const { text, file, color } = noteData;
-        const isFieldConfiguredForCat = !isGeneral && !!settings.reportSettings.categoryFieldNotesEnabled?.[categoryId];
-        const isField = isFieldConfiguredForCat && (noteData.isFieldNote ?? (noteData.stage === 'field' || activeNoteStage === 'field'));
-        const noteStage: 'workshop' | 'field' = isField ? 'field' : 'workshop';
+            const noteId = uuidv4();
+            const nowTs = Date.now();
+            recentlyAddedNoteIdsRef.current.set(noteId, nowTs);
+            deletedNoteIdsRef.current.delete(noteId);
+            pendingNoteDeletesRef.current.delete(noteId);
 
-        // Optimistic UI update
-        const previewUrl = file ? URL.createObjectURL(file) : undefined;
-        const placeholderNote: Note = {
-            id: noteId,
-            text,
-            originalText: text, // Store original text for formalization
-            image: previewUrl,
-            status: 'saving',
-            authorId: authUser.id,
-            authorName: authUser.name,
-            highlightColor: color || undefined,
-            displayTranslation: { lang: 'ar', isActive: false }, // Default to Arabic, inactive
-            categoryId: categoryId,
-            stage: noteStage,
-            isFieldNote: isField,
-            localFile: file || undefined // Store file locally for retry
+            const { text, file, color } = noteData;
+            const isFieldConfiguredForCat = !isGeneral && !!settings.reportSettings.categoryFieldNotesEnabled?.[categoryId];
+            const isField = isFieldConfiguredForCat && (noteData.isFieldNote ?? (noteData.stage === 'field' || activeNoteStage === 'field'));
+            const noteStage: 'workshop' | 'field' = isField ? 'field' : 'workshop';
+
+            // Optimistic UI update
+            const previewUrl = file ? URL.createObjectURL(file) : undefined;
+            const placeholderNote: Note = {
+                id: noteId,
+                text,
+                originalText: text, // Store original text for formalization
+                image: previewUrl,
+                status: 'saving',
+                authorId: authUser.id,
+                authorName: authUser.name,
+                highlightColor: color || undefined,
+                displayTranslation: { lang: 'ar', isActive: false }, // Default to Arabic, inactive
+                categoryId: categoryId,
+                stage: noteStage,
+                isFieldNote: isField,
+                localFile: file || undefined // Store file locally for retry
+            };
+
+            pendingNoteUpsertsRef.current.set(noteId, { sectionId: categoryId, note: placeholderNote, ts: nowTs });
+            setHasUnsavedChanges(true);
+            hasUnsavedChangesRef.current = true;
+
+            if (isGeneral) {
+                inspectionDataRef.current.generalNotes = [...inspectionDataRef.current.generalNotes, placeholderNote];
+                setGeneralNotes(prev => [...prev, placeholderNote]);
+            } else {
+                inspectionDataRef.current.categoryNotes = {
+                    ...inspectionDataRef.current.categoryNotes,
+                    [categoryId]: [...(inspectionDataRef.current.categoryNotes[categoryId] || []), placeholderNote]
+                };
+                setCategoryNotes(prev => ({ ...prev, [categoryId]: [...(prev[categoryId] || []), placeholderNote] }));
+            }
+
+            scrollToBottom();
+
+            if (file) {
+                trackDataTransfer(file.size);
+            }
+
+            try {
+                let imageUrl: string | undefined = undefined;
+                if (file) {
+                    const timestamp = Date.now();
+                    const customFileName = `Req-${request.request_number}_Colored_${timestamp}_1`;
+                    imageUrl = await uploadImage(file, 'note_images', 'colored_attachments', customFileName);
+                }
+
+                if (previewUrl && imageUrl !== previewUrl) {
+                    URL.revokeObjectURL(previewUrl);
+                }
+
+                const categoryName = isGeneral ? 'عامة' : customFindingCategories.find(c => c.id === categoryId)?.name || 'غير معروف';
+                const actionName = isGeneral ? 'إضافة ملاحظة عامة' : isField ? 'إضافة ملاحظة ميدانية' : 'إضافة ملاحظة فنية';
+                addActivityLogEntry(actionName, `"${text}"${isGeneral ? '' : ` في قسم "${categoryName}"${isField ? ' (ميداني)' : ' (ورشة)'}`}`, imageUrl, noteId);
+
+                // Update to saved state with real image URL
+                const finalNote: Note = { ...placeholderNote, image: imageUrl, status: 'saving', localFile: undefined };
+                pendingNoteUpsertsRef.current.set(noteId, { sectionId: categoryId, note: finalNote, ts: Date.now() });
+                recentlyAddedNoteIdsRef.current.set(noteId, Date.now());
+
+                if (isGeneral) {
+                    inspectionDataRef.current.generalNotes = inspectionDataRef.current.generalNotes.map(n => n.id === noteId ? finalNote : n);
+                } else {
+                    inspectionDataRef.current.categoryNotes = {
+                        ...inspectionDataRef.current.categoryNotes,
+                        [categoryId]: (inspectionDataRef.current.categoryNotes[categoryId] || []).map(n => n.id === noteId ? finalNote : n)
+                    };
+                }
+
+                if (isMounted.current) {
+                    if (isGeneral) {
+                        setGeneralNotes(prev => prev.map(n => n.id === noteId ? finalNote : n));
+                    } else {
+                        setCategoryNotes(prev => ({ ...prev, [categoryId]: (prev[categoryId] || []).map(n => n.id === noteId ? finalNote : n) }));
+                    }
+                    scrollToBottom();
+                }
+
+                debouncedSave();
+
+            } catch (error) {
+                console.error("Failed to add note:", error);
+                addNotification({ title: 'خطأ في الشبكة', message: 'فشل حفظ الملاحظة. تم حفظها محلياً، يمكنك إعادة المحاولة عند توفر النت.', type: 'error' });
+
+                const errorNote: Note = { ...placeholderNote, status: 'error', localFile: file || undefined };
+                pendingNoteUpsertsRef.current.set(noteId, { sectionId: categoryId, note: errorNote, ts: Date.now() });
+
+                if (isGeneral) {
+                    inspectionDataRef.current.generalNotes = inspectionDataRef.current.generalNotes.map(n => n.id === noteId ? errorNote : n);
+                } else {
+                    inspectionDataRef.current.categoryNotes = {
+                        ...inspectionDataRef.current.categoryNotes,
+                        [categoryId]: (inspectionDataRef.current.categoryNotes[categoryId] || []).map(n => n.id === noteId ? errorNote : n)
+                    };
+                }
+
+                if (isMounted.current) {
+                    if (isGeneral) {
+                        setGeneralNotes(prev => prev.map(n => n.id === noteId ? errorNote : n));
+                    } else {
+                        setCategoryNotes(prev => ({ ...prev, [categoryId]: (prev[categoryId] || []).map(n => n.id === noteId ? errorNote : n) }));
+                    }
+                }
+            }
         };
 
-        if (isGeneral) {
-            setGeneralNotes(prev => [...prev, placeholderNote]);
-        } else {
-            setCategoryNotes(prev => ({ ...prev, [categoryId]: [...(prev[categoryId] || []), placeholderNote] }));
-        }
-
-        scrollToBottom();
-
-        if (file) {
-            trackDataTransfer(file.size);
-        }
-
+        const task = runAddNote();
+        inFlightAddNotePromisesRef.current.add(task);
         try {
-            let imageUrl: string | undefined = undefined;
-            if (file) {
-                const timestamp = Date.now();
-                const customFileName = `Req-${request.request_number}_Colored_${timestamp}_1`;
-                imageUrl = await uploadImage(file, 'note_images', 'colored_attachments', customFileName);
-            }
-
-            if (previewUrl && imageUrl !== previewUrl) {
-                URL.revokeObjectURL(previewUrl);
-            }
-
-            const categoryName = isGeneral ? 'عامة' : customFindingCategories.find(c => c.id === categoryId)?.name || 'غير معروف';
-            const actionName = isGeneral ? 'إضافة ملاحظة عامة' : isField ? 'إضافة ملاحظة ميدانية' : 'إضافة ملاحظة فنية';
-            addActivityLogEntry(actionName, `"${text}"${isGeneral ? '' : ` في قسم "${categoryName}"${isField ? ' (ميداني)' : ' (ورشة)'}`}`, imageUrl, noteId);
-
-            // Update to saved state with real image URL
-            const finalNote: Note = { ...placeholderNote, image: imageUrl, status: 'saving', localFile: undefined }; // keep 'saving' until performSave confirms
-
-            if (isMounted.current) {
-                if (isGeneral) {
-                    setGeneralNotes(prev => prev.map(n => n.id === noteId ? finalNote : n));
-                } else {
-                    setCategoryNotes(prev => ({ ...prev, [categoryId]: prev[categoryId].map(n => n.id === noteId ? finalNote : n) }));
-                }
-                scrollToBottom();
-            }
-
-            debouncedSave();
-
-        } catch (error) {
-            console.error("Failed to add note:", error);
-            addNotification({ title: 'خطأ في الشبكة', message: 'فشل حفظ الملاحظة. تم حفظها محلياً، يمكنك إعادة المحاولة عند توفر النت.', type: 'error' });
-
-            const errorNote: Note = { ...placeholderNote, status: 'error', localFile: file || undefined };
-
-            if (isMounted.current) {
-                if (isGeneral) {
-                    setGeneralNotes(prev => prev.map(n => n.id === noteId ? errorNote : n));
-                } else {
-                    setCategoryNotes(prev => ({ ...prev, [categoryId]: (prev[categoryId] || []).map(n => n.id === noteId ? errorNote : n) }));
-                }
-            }
+            await task;
+        } finally {
+            inFlightAddNotePromisesRef.current.delete(task);
         }
-    }, [isLocked, authUser, activeTab, activeNoteStage, customFindingCategories, addActivityLogEntry, debouncedSave, trackDataTransfer, uploadImage, addNotification, scrollToBottom]); // Fixed: activeTab
+    }, [isLocked, authUser, activeTab, activeNoteStage, customFindingCategories, addActivityLogEntry, debouncedSave, trackDataTransfer, uploadImage, addNotification, scrollToBottom, settings.reportSettings.categoryFieldNotesEnabled, request?.request_number, setHasUnsavedChanges]);
 
     const handleToggleNoteStage = (categoryId: string, noteId: string) => {
         if (isLocked) return;
         lastInteractionRef.current = Date.now();
-        setCategoryNotes(prev => {
-            const catNotes = prev[categoryId] || [];
-            const targetNote = catNotes.find(n => n.id === noteId);
-            if (!targetNote) return prev;
-            const newIsField = !(targetNote.isFieldNote || targetNote.stage === 'field');
-            const updated = catNotes.map(n => {
-                if (n.id === noteId) {
-                    return {
-                        ...n,
-                        isFieldNote: newIsField,
-                        stage: (newIsField ? 'field' : 'workshop') as 'workshop' | 'field',
-                        status: 'saving' as const
-                    };
-                }
-                return n;
-            });
-            const catName = customFindingCategories.find(c => c.id === categoryId)?.name || 'القسم';
-            const fieldTitle = settings.reportSettings.categoryFieldNotesTitles?.[categoryId] || 'ميداني';
-            addActivityLogEntry(
-                'تعديل تصنيف ملاحظة',
-                `تم نقل الملاحظة "${targetNote.text.substring(0, 30)}..." في قسم "${catName}" إلى (${newIsField ? fieldTitle : 'فحص فني'})`,
-                targetNote.image,
-                noteId
-            );
-            return { ...prev, [categoryId]: updated };
-        });
+        const catNotes = inspectionDataRef.current.categoryNotes[categoryId] || [];
+        const targetNote = catNotes.find(n => n.id === noteId);
+        if (!targetNote) return;
+
+        const newIsField = !(targetNote.isFieldNote || targetNote.stage === 'field');
+        const updatedNote: Note = {
+            ...targetNote,
+            isFieldNote: newIsField,
+            stage: (newIsField ? 'field' : 'workshop') as 'workshop' | 'field',
+            status: 'saving'
+        };
+
+        const nowTs = Date.now();
+        pendingNoteUpsertsRef.current.set(noteId, { sectionId: categoryId, note: updatedNote, ts: nowTs });
+        recentlyAddedNoteIdsRef.current.set(noteId, nowTs);
+        pendingNoteDeletesRef.current.delete(noteId);
+        deletedNoteIdsRef.current.delete(noteId);
+
+        const updatedList = catNotes.map(n => n.id === noteId ? updatedNote : n);
+        inspectionDataRef.current.categoryNotes = {
+            ...inspectionDataRef.current.categoryNotes,
+            [categoryId]: updatedList
+        };
+        setCategoryNotes(prev => ({
+            ...prev,
+            [categoryId]: (prev[categoryId] || []).map(n => n.id === noteId ? updatedNote : n)
+        }));
+
+        const catName = customFindingCategories.find(c => c.id === categoryId)?.name || 'القسم';
+        const fieldTitle = settings.reportSettings.categoryFieldNotesTitles?.[categoryId] || 'ميداني';
+        addActivityLogEntry(
+            'تعديل تصنيف ملاحظة',
+            `تم نقل الملاحظة "${targetNote.text.substring(0, 30)}..." في قسم "${catName}" إلى (${newIsField ? fieldTitle : 'فحص فني'})`,
+            targetNote.image,
+            noteId
+        );
         debouncedSave();
         addNotification({ title: 'تم النقل', message: 'تم نقل تصنيف الملاحظة بنجاح.', type: 'success' });
     };
@@ -1609,37 +2289,48 @@ export const FillRequest: React.FC = () => {
     const handleSetNoteStage = (categoryId: string, noteId: string, newStage: 'workshop' | 'field') => {
         if (isLocked) return;
         lastInteractionRef.current = Date.now();
-        setCategoryNotes(prev => {
-            const catNotes = prev[categoryId] || [];
-            const targetNote = catNotes.find(n => n.id === noteId);
-            if (!targetNote) return prev;
-            const currentStage = (targetNote.isFieldNote || targetNote.stage === 'field') ? 'field' : 'workshop';
-            if (currentStage === newStage) {
-                setColorPickerOpenFor(null);
-                return prev;
-            }
-            const isField = newStage === 'field';
-            const updated = catNotes.map(n => {
-                if (n.id === noteId) {
-                    return {
-                        ...n,
-                        isFieldNote: isField,
-                        stage: newStage,
-                        status: 'saving' as const
-                    };
-                }
-                return n;
-            });
-            const catName = customFindingCategories.find(c => c.id === categoryId)?.name || 'القسم';
-            const fieldTitle = settings.reportSettings.categoryFieldNotesTitles?.[categoryId] || 'ميداني';
-            addActivityLogEntry(
-                'تعديل تصنيف ملاحظة',
-                `تم نقل الملاحظة "${targetNote.text.substring(0, 30)}..." في قسم "${catName}" إلى (${isField ? fieldTitle : 'فحص فني'})`,
-                targetNote.image,
-                noteId
-            );
-            return { ...prev, [categoryId]: updated };
-        });
+        const catNotes = inspectionDataRef.current.categoryNotes[categoryId] || [];
+        const targetNote = catNotes.find(n => n.id === noteId);
+        if (!targetNote) return;
+
+        const currentStage = (targetNote.isFieldNote || targetNote.stage === 'field') ? 'field' : 'workshop';
+        if (currentStage === newStage) {
+            setColorPickerOpenFor(null);
+            return;
+        }
+
+        const isField = newStage === 'field';
+        const updatedNote: Note = {
+            ...targetNote,
+            isFieldNote: isField,
+            stage: newStage,
+            status: 'saving'
+        };
+
+        const nowTs = Date.now();
+        pendingNoteUpsertsRef.current.set(noteId, { sectionId: categoryId, note: updatedNote, ts: nowTs });
+        recentlyAddedNoteIdsRef.current.set(noteId, nowTs);
+        pendingNoteDeletesRef.current.delete(noteId);
+        deletedNoteIdsRef.current.delete(noteId);
+
+        const updatedList = catNotes.map(n => n.id === noteId ? updatedNote : n);
+        inspectionDataRef.current.categoryNotes = {
+            ...inspectionDataRef.current.categoryNotes,
+            [categoryId]: updatedList
+        };
+        setCategoryNotes(prev => ({
+            ...prev,
+            [categoryId]: (prev[categoryId] || []).map(n => n.id === noteId ? updatedNote : n)
+        }));
+
+        const catName = customFindingCategories.find(c => c.id === categoryId)?.name || 'القسم';
+        const fieldTitle = settings.reportSettings.categoryFieldNotesTitles?.[categoryId] || 'ميداني';
+        addActivityLogEntry(
+            'تعديل تصنيف ملاحظة',
+            `تم نقل الملاحظة "${targetNote.text.substring(0, 30)}..." في قسم "${catName}" إلى (${isField ? fieldTitle : 'فحص فني'})`,
+            targetNote.image,
+            noteId
+        );
         debouncedSave();
         setColorPickerOpenFor(null);
         addNotification({ title: 'تم النقل', message: 'تم نقل الملاحظة بنجاح.', type: 'success' });
@@ -1655,22 +2346,63 @@ export const FillRequest: React.FC = () => {
             icon: 'warning',
             onConfirm: async () => {
                 lastInteractionRef.current = Date.now();
-                if (debounceTimeoutRef.current) clearTimeout(debounceTimeoutRef.current);
-                const catNotes = categoryNotes[categoryId] || [];
+                if (debounceTimeoutRef.current) {
+                    clearTimeout(debounceTimeoutRef.current);
+                    debounceTimeoutRef.current = null;
+                }
+                const prevCategoryNotes = inspectionDataRef.current.categoryNotes;
+                const prevLogs = inspectionDataRef.current.activityLog;
+                const catNotes = prevCategoryNotes[categoryId] || [];
                 const notesToDelete = catNotes.filter(n => (stage === 'field' ? (n.isFieldNote || n.stage === 'field') : (!n.isFieldNote && n.stage !== 'field')));
-                notesToDelete.forEach(n => {
-                    deletedNoteIdsRef.current.set(n.id, Date.now());
-                    recentlyAddedNoteIdsRef.current.delete(n.id);
-                    if (n.image) deleteImage(n.image).catch(() => {});
+                if (notesToDelete.length === 0) return;
+
+                const deletedIds = notesToDelete.map(n => n.id);
+                const nowTs = Date.now();
+                deletedIds.forEach(id => {
+                    pendingNoteDeletesRef.current.set(id, { ts: nowTs, saved: false });
+                    deletedNoteIdsRef.current.set(id, nowTs);
+                    pendingNoteUpsertsRef.current.delete(id);
+                    recentlyAddedNoteIdsRef.current.delete(id);
                 });
+
                 const remainingNotes = catNotes.filter(n => (stage === 'field' ? (!n.isFieldNote && n.stage !== 'field') : (n.isFieldNote || n.stage === 'field')));
-                const newCatNotes = { ...categoryNotes, [categoryId]: remainingNotes };
+                const newCatNotes = { ...prevCategoryNotes };
+                if (remainingNotes.length > 0) {
+                    newCatNotes[categoryId] = remainingNotes;
+                } else {
+                    delete newCatNotes[categoryId];
+                }
                 inspectionDataRef.current.categoryNotes = newCatNotes;
-                setCategoryNotes(prev => ({ ...prev, [categoryId]: remainingNotes }));
+                setCategoryNotes(newCatNotes);
+
                 const catName = customFindingCategories.find(c => c.id === categoryId)?.name || 'القسم';
-                addActivityLogEntry(`حذف ${stageLabel}`, `تم حذف جميع ${stageLabel} في قسم "${catName}"`);
-                debouncedSave();
-                addNotification({ title: 'نجاح', message: `تم حذف جميع ${stageLabel}.`, type: 'success' });
+                const newLog = createActivityLog(`حذف ${stageLabel}`, `تم حذف جميع ${stageLabel} في قسم "${catName}"`);
+                const nextLogs = newLog ? [newLog, ...prevLogs] : prevLogs;
+                if (newLog) {
+                    inspectionDataRef.current.activityLog = nextLogs;
+                    setActivityLog(nextLogs);
+                }
+
+                try {
+                    await performSave(false, undefined, { deletedNoteIds: deletedIds, activityLog: nextLogs });
+                    notesToDelete.forEach(n => {
+                        if (n.image) deleteImage(n.image).catch(() => {});
+                    });
+                    addNotification({ title: 'نجاح', message: `تم حذف جميع ${stageLabel}.`, type: 'success' });
+                } catch (err) {
+                    console.error("Failed to delete notes by stage:", err);
+                    deletedIds.forEach(id => {
+                        pendingNoteDeletesRef.current.delete(id);
+                        deletedNoteIdsRef.current.delete(id);
+                    });
+                    inspectionDataRef.current.categoryNotes = prevCategoryNotes;
+                    inspectionDataRef.current.activityLog = prevLogs;
+                    if (isMounted.current) {
+                        setCategoryNotes(prevCategoryNotes);
+                        setActivityLog(prevLogs);
+                    }
+                    addNotification({ title: 'خطأ', message: `فشل حذف ${stageLabel}.`, type: 'error' });
+                }
             }
         });
     };
@@ -1719,53 +2451,56 @@ export const FillRequest: React.FC = () => {
         if (isLocked) return;
         if (deletingNoteIds.has(idToRemove) || !request) return;
 
-        // Mark interaction
-        lastInteractionRef.current = Date.now();
-        deletedNoteIdsRef.current.set(idToRemove, Date.now());
-        recentlyAddedNoteIdsRef.current.delete(idToRemove);
-
-        const noteToDelete = generalNotes.find(note => note.id === idToRemove);
+        const prevGeneralNotes = inspectionDataRef.current.generalNotes;
+        const prevLogs = inspectionDataRef.current.activityLog;
+        const noteToDelete = prevGeneralNotes.find(note => note.id === idToRemove);
         if (!noteToDelete) return;
+
+        const nowTs = Date.now();
+        lastInteractionRef.current = nowTs;
+        pendingNoteDeletesRef.current.set(idToRemove, { ts: nowTs, saved: false });
+        deletedNoteIdsRef.current.set(idToRemove, nowTs);
+        pendingNoteUpsertsRef.current.delete(idToRemove);
+        recentlyAddedNoteIdsRef.current.delete(idToRemove);
 
         setDeletingNoteIds(prev => new Set(prev).add(idToRemove));
 
         try {
-            if (debounceTimeoutRef.current) clearTimeout(debounceTimeoutRef.current);
-
-            if (noteToDelete.image) {
-                trackDataTransfer(200);
-                deleteImage(noteToDelete.image).catch(err => {
-                    console.error("Failed to delete image from storage", err);
-                    // Don't block UI on image delete fail
-                });
+            if (debounceTimeoutRef.current) {
+                clearTimeout(debounceTimeoutRef.current);
+                debounceTimeoutRef.current = null;
             }
 
-            const newGeneralNotes = generalNotes.filter(note => note.id !== idToRemove);
+            const newGeneralNotes = prevGeneralNotes.filter(note => note.id !== idToRemove);
             inspectionDataRef.current.generalNotes = newGeneralNotes;
             const newLog = createActivityLog('حذف ملاحظة عامة', `"${noteToDelete.text}"`, noteToDelete.image);
-            const newActivityLog = newLog ? [newLog, ...activityLog] : activityLog;
-
-            const updatedRequest: Partial<InspectionRequest> & { id: string } = {
-                id: request.id,
-                general_notes: newGeneralNotes.map(({ status, ...rest }) => rest as Note),
-                activity_log: newActivityLog,
-                updated_at: new Date().toISOString()
-            };
-
-            trackDataTransfer(estimateObjectSize(updatedRequest));
-            await updateRequest(updatedRequest);
+            const newActivityLog = newLog ? [newLog, ...prevLogs] : prevLogs;
+            inspectionDataRef.current.activityLog = newActivityLog;
 
             if (isMounted.current) {
                 setGeneralNotes(newGeneralNotes);
                 setActivityLog(newActivityLog);
             }
 
-            if (inspectionDataRef.current.structuredFindings.some(f => f.status === 'saving' || f.status === 'error')) {
-                debouncedSave();
+            await performSave(false, undefined, { deletedNoteIds: [idToRemove], activityLog: newActivityLog });
+
+            if (noteToDelete.image) {
+                trackDataTransfer(200);
+                deleteImage(noteToDelete.image).catch(err => {
+                    console.error("Failed to delete image from storage", err);
+                });
             }
 
         } catch (error) {
             console.error("Deletion failed:", error);
+            pendingNoteDeletesRef.current.delete(idToRemove);
+            deletedNoteIdsRef.current.delete(idToRemove);
+            inspectionDataRef.current.generalNotes = prevGeneralNotes;
+            inspectionDataRef.current.activityLog = prevLogs;
+            if (isMounted.current) {
+                setGeneralNotes(prevGeneralNotes);
+                setActivityLog(prevLogs);
+            }
             addNotification({ title: 'خطأ', message: 'فشل حذف الملاحظة.', type: 'error' });
         } finally {
             if (isMounted.current) {
@@ -1780,7 +2515,8 @@ export const FillRequest: React.FC = () => {
 
     const handleDeleteAllGeneralNotes = () => {
         if (isLocked) return;
-        const visibleNotes = generalNotes.filter(n => n.text !== '__HANDWRITTEN_REPORT_TRUE__');
+        const currentGeneral = inspectionDataRef.current.generalNotes;
+        const visibleNotes = currentGeneral.filter(n => n.text !== '__HANDWRITTEN_REPORT_TRUE__');
         if (visibleNotes.length === 0) return;
         showConfirmModal({
             title: 'حذف جميع الملاحظات العامة',
@@ -1788,35 +2524,54 @@ export const FillRequest: React.FC = () => {
             onConfirm: async () => {
                 if (!request) return;
 
-                lastInteractionRef.current = Date.now(); // Mark interaction
-                if (debounceTimeoutRef.current) clearTimeout(debounceTimeoutRef.current);
+                const prevGeneralNotes = inspectionDataRef.current.generalNotes;
+                const prevLogs = inspectionDataRef.current.activityLog;
+                const toDelete = prevGeneralNotes.filter(n => n.text !== '__HANDWRITTEN_REPORT_TRUE__');
+                const deletedIds = toDelete.map(n => n.id);
+                if (deletedIds.length === 0) return;
 
-                visibleNotes.forEach(n => {
-                    deletedNoteIdsRef.current.set(n.id, Date.now());
-                    recentlyAddedNoteIdsRef.current.delete(n.id);
+                const nowTs = Date.now();
+                lastInteractionRef.current = nowTs;
+                if (debounceTimeoutRef.current) {
+                    clearTimeout(debounceTimeoutRef.current);
+                    debounceTimeoutRef.current = null;
+                }
+
+                deletedIds.forEach(id => {
+                    pendingNoteDeletesRef.current.set(id, { ts: nowTs, saved: false });
+                    deletedNoteIdsRef.current.set(id, nowTs);
+                    pendingNoteUpsertsRef.current.delete(id);
+                    recentlyAddedNoteIdsRef.current.delete(id);
                 });
 
                 const newLog = createActivityLog('حذف جماعي', 'تم حذف جميع الملاحظات العامة');
-                const newActivityLog = newLog ? [newLog, ...activityLog] : activityLog;
+                const newActivityLog = newLog ? [newLog, ...prevLogs] : prevLogs;
+                const sysNotes = prevGeneralNotes.filter(n => n.text === '__HANDWRITTEN_REPORT_TRUE__');
 
-                const sysNotes = generalNotes.filter(n => n.text === '__HANDWRITTEN_REPORT_TRUE__');
                 inspectionDataRef.current.generalNotes = sysNotes;
-                const updatedRequest: Partial<InspectionRequest> & { id: string } = {
-                    id: request.id,
-                    general_notes: sysNotes,
-                    activity_log: newActivityLog,
-                    updated_at: new Date().toISOString()
-                };
+                inspectionDataRef.current.activityLog = newActivityLog;
+                if (isMounted.current) {
+                    setGeneralNotes(sysNotes);
+                    setActivityLog(newActivityLog);
+                }
 
                 try {
-                    trackDataTransfer(estimateObjectSize(updatedRequest));
-                    await updateRequest(updatedRequest);
-                    if (isMounted.current) {
-                        setGeneralNotes(sysNotes);
-                        setActivityLog(newActivityLog);
-                    }
+                    await performSave(false, undefined, { deletedNoteIds: deletedIds, activityLog: newActivityLog });
+                    toDelete.forEach(n => {
+                        if (n.image) deleteImage(n.image).catch(() => {});
+                    });
                     addNotification({ title: 'نجاح', message: 'تم حذف جميع الملاحظات العامة.', type: 'success' });
                 } catch (e) {
+                    deletedIds.forEach(id => {
+                        pendingNoteDeletesRef.current.delete(id);
+                        deletedNoteIdsRef.current.delete(id);
+                    });
+                    inspectionDataRef.current.generalNotes = prevGeneralNotes;
+                    inspectionDataRef.current.activityLog = prevLogs;
+                    if (isMounted.current) {
+                        setGeneralNotes(prevGeneralNotes);
+                        setActivityLog(prevLogs);
+                    }
                     addNotification({ title: 'خطأ', message: 'فشل الحذف الجماعي.', type: 'error' });
                 }
             }
@@ -1827,19 +2582,47 @@ export const FillRequest: React.FC = () => {
         if (isLocked) return;
         if (deletingNoteIds.has(idToRemove) || !request) return;
 
-        // Mark interaction
-        lastInteractionRef.current = Date.now();
-        deletedNoteIdsRef.current.set(idToRemove, Date.now());
-        recentlyAddedNoteIdsRef.current.delete(idToRemove);
-
-        const notesForCategory = categoryNotes[categoryId] || [];
+        const prevCategoryNotes = inspectionDataRef.current.categoryNotes;
+        const prevLogs = inspectionDataRef.current.activityLog;
+        const notesForCategory = prevCategoryNotes[categoryId] || [];
         const noteToDelete = notesForCategory.find(note => note.id === idToRemove);
         if (!noteToDelete) return;
+
+        const nowTs = Date.now();
+        lastInteractionRef.current = nowTs;
+        pendingNoteDeletesRef.current.set(idToRemove, { ts: nowTs, saved: false });
+        deletedNoteIdsRef.current.set(idToRemove, nowTs);
+        pendingNoteUpsertsRef.current.delete(idToRemove);
+        recentlyAddedNoteIdsRef.current.delete(idToRemove);
 
         setDeletingNoteIds(prev => new Set(prev).add(idToRemove));
 
         try {
-            if (debounceTimeoutRef.current) clearTimeout(debounceTimeoutRef.current);
+            if (debounceTimeoutRef.current) {
+                clearTimeout(debounceTimeoutRef.current);
+                debounceTimeoutRef.current = null;
+            }
+
+            const newNotesForCategory = notesForCategory.filter(note => note.id !== idToRemove);
+            const newCategoryNotes = { ...prevCategoryNotes };
+            if (newNotesForCategory.length > 0) {
+                newCategoryNotes[categoryId] = newNotesForCategory;
+            } else {
+                delete newCategoryNotes[categoryId];
+            }
+            inspectionDataRef.current.categoryNotes = newCategoryNotes;
+
+            const categoryName = customFindingCategories.find(c => c.id === categoryId)?.name || 'غير معروف';
+            const newLog = createActivityLog('حذف ملاحظة', `"${noteToDelete.text}" من قسم "${categoryName}"`, noteToDelete.image);
+            const newActivityLog = newLog ? [newLog, ...prevLogs] : prevLogs;
+            inspectionDataRef.current.activityLog = newActivityLog;
+
+            if (isMounted.current) {
+                setCategoryNotes(newCategoryNotes);
+                setActivityLog(newActivityLog);
+            }
+
+            await performSave(false, undefined, { deletedNoteIds: [idToRemove], activityLog: newActivityLog });
 
             if (noteToDelete.image) {
                 trackDataTransfer(200);
@@ -1848,41 +2631,16 @@ export const FillRequest: React.FC = () => {
                 });
             }
 
-            const newNotesForCategory = notesForCategory.filter(note => note.id !== idToRemove);
-            const newCategoryNotes = { ...categoryNotes, [categoryId]: newNotesForCategory };
-            inspectionDataRef.current.categoryNotes = newCategoryNotes;
-
-            const categoryName = customFindingCategories.find(c => c.id === categoryId)?.name || 'غير معروف';
-            const newLog = createActivityLog('حذف ملاحظة', `"${noteToDelete.text}" من قسم "${categoryName}"`, noteToDelete.image);
-            const newActivityLog = newLog ? [newLog, ...activityLog] : activityLog;
-
-            const cleanCategoryNotes = (notesMap: Record<string, Note[]>) => {
-                const newMap: Record<string, Note[]> = {};
-                for (const key in notesMap) { newMap[key] = (notesMap[key] || []).map(({ status, ...rest }) => rest) as Note[]; }
-                return newMap;
-            };
-
-            const updatedRequest: Partial<InspectionRequest> & { id: string } = {
-                id: request.id,
-                category_notes: cleanCategoryNotes(newCategoryNotes),
-                activity_log: newActivityLog,
-                updated_at: new Date().toISOString()
-            };
-
-            trackDataTransfer(estimateObjectSize(updatedRequest));
-            await updateRequest(updatedRequest);
-
-            if (isMounted.current) {
-                setCategoryNotes(newCategoryNotes);
-                setActivityLog(newActivityLog);
-            }
-
-            if (inspectionDataRef.current.structuredFindings.some(f => f.status === 'saving' || f.status === 'error')) {
-                debouncedSave();
-            }
-
         } catch (error) {
             console.error("Deletion failed:", error);
+            pendingNoteDeletesRef.current.delete(idToRemove);
+            deletedNoteIdsRef.current.delete(idToRemove);
+            inspectionDataRef.current.categoryNotes = prevCategoryNotes;
+            inspectionDataRef.current.activityLog = prevLogs;
+            if (isMounted.current) {
+                setCategoryNotes(prevCategoryNotes);
+                setActivityLog(prevLogs);
+            }
             addNotification({ title: 'خطأ', message: 'فشل حذف الملاحظة.', type: 'error' });
         } finally {
             if (isMounted.current) {
@@ -1897,51 +2655,65 @@ export const FillRequest: React.FC = () => {
 
     const handleDeleteAllCategoryNotes = (categoryId: string) => {
         if (isLocked) return;
-        if (!categoryNotes[categoryId] || categoryNotes[categoryId].length === 0) return;
+        const currentCategoryList = inspectionDataRef.current.categoryNotes[categoryId] || [];
+        if (currentCategoryList.length === 0) return;
         showConfirmModal({
             title: 'حذف جميع الملاحظات في هذا القسم',
             message: 'هل أنت متأكد من حذف جميع الملاحظات في هذا القسم؟',
             onConfirm: async () => {
                 if (!request) return;
 
-                lastInteractionRef.current = Date.now(); // Mark interaction
-                if (debounceTimeoutRef.current) clearTimeout(debounceTimeoutRef.current);
+                const prevCategoryNotes = inspectionDataRef.current.categoryNotes;
+                const prevLogs = inspectionDataRef.current.activityLog;
+                const toDelete = prevCategoryNotes[categoryId] || [];
+                const deletedIds = toDelete.map(n => n.id);
+                if (deletedIds.length === 0) return;
 
-                (categoryNotes[categoryId] || []).forEach(n => {
-                    deletedNoteIdsRef.current.set(n.id, Date.now());
-                    recentlyAddedNoteIdsRef.current.delete(n.id);
+                const nowTs = Date.now();
+                lastInteractionRef.current = nowTs;
+                if (debounceTimeoutRef.current) {
+                    clearTimeout(debounceTimeoutRef.current);
+                    debounceTimeoutRef.current = null;
+                }
+
+                deletedIds.forEach(id => {
+                    pendingNoteDeletesRef.current.set(id, { ts: nowTs, saved: false });
+                    deletedNoteIdsRef.current.set(id, nowTs);
+                    pendingNoteUpsertsRef.current.delete(id);
+                    recentlyAddedNoteIdsRef.current.delete(id);
                 });
 
                 const categoryName = customFindingCategories.find(c => c.id === categoryId)?.name || 'غير معروف';
                 const newLog = createActivityLog('حذف جماعي', `تم حذف جميع الملاحظات من قسم "${categoryName}"`);
-                const newActivityLog = newLog ? [newLog, ...activityLog] : activityLog;
+                const newActivityLog = newLog ? [newLog, ...prevLogs] : prevLogs;
 
-                const newCategoryNotes = { ...categoryNotes };
+                const newCategoryNotes = { ...prevCategoryNotes };
                 delete newCategoryNotes[categoryId];
                 inspectionDataRef.current.categoryNotes = newCategoryNotes;
+                inspectionDataRef.current.activityLog = newActivityLog;
 
-                const cleanCategoryNotes = (notesMap: Record<string, Note[]>) => {
-                    const newMap: Record<string, Note[]> = {};
-                    for (const key in notesMap) { newMap[key] = (notesMap[key] || []).map(({ status, ...rest }) => rest) as Note[]; }
-                    return newMap;
-                };
-
-                const updatedRequest: Partial<InspectionRequest> & { id: string } = {
-                    id: request.id,
-                    category_notes: cleanCategoryNotes(newCategoryNotes),
-                    activity_log: newActivityLog,
-                    updated_at: new Date().toISOString()
-                };
+                if (isMounted.current) {
+                    setCategoryNotes(newCategoryNotes);
+                    setActivityLog(newActivityLog);
+                }
 
                 try {
-                    trackDataTransfer(estimateObjectSize(updatedRequest));
-                    await updateRequest(updatedRequest);
-                    if (isMounted.current) {
-                        setCategoryNotes(newCategoryNotes);
-                        setActivityLog(newActivityLog);
-                    }
+                    await performSave(false, undefined, { deletedNoteIds: deletedIds, activityLog: newActivityLog });
+                    toDelete.forEach(n => {
+                        if (n.image) deleteImage(n.image).catch(() => {});
+                    });
                     addNotification({ title: 'نجاح', message: 'تم حذف جميع ملاحظات القسم.', type: 'success' });
                 } catch (e) {
+                    deletedIds.forEach(id => {
+                        pendingNoteDeletesRef.current.delete(id);
+                        deletedNoteIdsRef.current.delete(id);
+                    });
+                    inspectionDataRef.current.categoryNotes = prevCategoryNotes;
+                    inspectionDataRef.current.activityLog = prevLogs;
+                    if (isMounted.current) {
+                        setCategoryNotes(prevCategoryNotes);
+                        setActivityLog(prevLogs);
+                    }
                     addNotification({ title: 'خطأ', message: 'فشل الحذف الجماعي.', type: 'error' });
                 }
             }
@@ -1966,31 +2738,46 @@ export const FillRequest: React.FC = () => {
     const handleHighlightColorChange = (noteId: string, categoryId: string | 'general', color: HighlightColor | null) => {
         if (isLocked) return;
 
-        const notesList = categoryId === 'general' ? generalNotes : categoryNotes[categoryId] || [];
+        lastInteractionRef.current = Date.now();
+        const notesList = categoryId === 'general'
+            ? inspectionDataRef.current.generalNotes
+            : (inspectionDataRef.current.categoryNotes[categoryId] || []);
         const originalNote = notesList.find(n => n.id === noteId);
+        if (!originalNote) return;
 
-        const updateLogic = (prevNotes: Note[]) => prevNotes.map(n =>
-            n.id === noteId
-                ? { ...n, highlightColor: color === null ? undefined : color, status: 'saving' as const }
-                : n
-        );
+        const updatedNote: Note = {
+            ...originalNote,
+            highlightColor: color === null ? undefined : color,
+            status: 'saving'
+        };
+
+        const nowTs = Date.now();
+        pendingNoteUpsertsRef.current.set(noteId, { sectionId: categoryId, note: updatedNote, ts: nowTs });
+        recentlyAddedNoteIdsRef.current.set(noteId, nowTs);
+        pendingNoteDeletesRef.current.delete(noteId);
+        deletedNoteIdsRef.current.delete(noteId);
+
+        const updateLogic = (prevNotes: Note[]) => prevNotes.map(n => n.id === noteId ? updatedNote : n);
 
         if (categoryId === 'general') {
+            inspectionDataRef.current.generalNotes = updateLogic(inspectionDataRef.current.generalNotes);
             setGeneralNotes(updateLogic);
         } else {
+            inspectionDataRef.current.categoryNotes = {
+                ...inspectionDataRef.current.categoryNotes,
+                [categoryId]: updateLogic(inspectionDataRef.current.categoryNotes[categoryId] || [])
+            };
             setCategoryNotes(prev => ({
                 ...prev,
                 [categoryId]: updateLogic(prev[categoryId] || [])
             }));
         }
 
-        if (originalNote) {
-            const oldColorName = originalNote.highlightColor ? highlightColors[originalNote.highlightColor].name : 'أبيض';
-            const newColorName = color ? highlightColors[color].name : 'أبيض';
-            const categoryName = categoryId === 'general' ? 'ملاحظات عامة' : customFindingCategories.find(c => c.id === categoryId)?.name || 'غير معروف';
-            const details = `قام ${authUser.name} بتغيير لون الملاحظة "${originalNote.text.substring(0, 30)}..." من (${oldColorName}) إلى (${newColorName}) في قسم "${categoryName}"`;
-            addActivityLogEntry('تلوين ملاحظة', details, undefined, noteId);
-        }
+        const oldColorName = originalNote.highlightColor ? highlightColors[originalNote.highlightColor].name : 'أبيض';
+        const newColorName = color ? highlightColors[color].name : 'أبيض';
+        const categoryName = categoryId === 'general' ? 'ملاحظات عامة' : customFindingCategories.find(c => c.id === categoryId)?.name || 'غير معروف';
+        const details = `قام ${authUser.name} بتغيير لون الملاحظة "${originalNote.text.substring(0, 30)}..." من (${oldColorName}) إلى (${newColorName}) في قسم "${categoryName}"`;
+        addActivityLogEntry('تلوين ملاحظة', details, undefined, noteId);
 
         debouncedSave();
         setColorPickerOpenFor(null);
@@ -2026,27 +2813,32 @@ export const FillRequest: React.FC = () => {
                 });
             }
 
-            const isFieldConfigured = editingNote?.categoryId !== 'general' && !!settings.reportSettings.categoryFieldNotesEnabled?.[editingNote.categoryId];
+            const targetCat = modalNoteData.targetCategoryId || categoryId;
+            const categoryChanged = targetCat !== categoryId;
+            const isFieldConfigured = targetCat !== 'general' && !!settings.reportSettings.categoryFieldNotesEnabled?.[targetCat];
             const isField = isFieldConfigured && modalNoteData.stage === 'field';
             const updatedNote: Note = {
                 ...originalNote,
                 text: modalNoteData.text,
-                originalText: originalNote.originalText || originalNote.text, // Ensure originalText is preserved before modification
+                originalText: originalNote.originalText || originalNote.text,
                 image: finalImageUrl,
                 highlightColor: modalNoteData.highlightColor || undefined,
+                categoryId: targetCat,
                 stage: isField ? 'field' : 'workshop',
                 isFieldNote: isField,
                 status: 'saving'
             };
 
-            recentlyAddedNoteIdsRef.current.set(updatedNote.id, Date.now());
+            const nowTs = Date.now();
+            lastInteractionRef.current = nowTs;
+            pendingNoteUpsertsRef.current.set(updatedNote.id, { sectionId: targetCat, note: updatedNote, ts: nowTs });
+            recentlyAddedNoteIdsRef.current.set(updatedNote.id, nowTs);
+            pendingNoteDeletesRef.current.delete(updatedNote.id);
             deletedNoteIdsRef.current.delete(updatedNote.id);
 
             const textChanged = originalNote.text !== modalNoteData.text;
             const imageChanged = originalNote.image !== finalImageUrl;
             const colorChanged = originalNote.highlightColor !== modalNoteData.highlightColor;
-            const targetCat = modalNoteData.targetCategoryId || categoryId;
-            const categoryChanged = targetCat !== categoryId;
             const stageChanged = (originalNote.stage || (originalNote.isFieldNote ? 'field' : 'workshop')) !== modalNoteData.stage;
 
             if (!textChanged && !imageChanged && !colorChanged && !categoryChanged && !stageChanged) {
@@ -2065,60 +2857,73 @@ export const FillRequest: React.FC = () => {
                 logDetails = `تم تحديث صورة الملاحظة "${modalNoteData.text}".`;
             }
 
-            if (isMounted.current) {
-                if (categoryChanged) {
-                    let newGeneralNotes = [...generalNotes];
-                    let newCategoryNotes = { ...categoryNotes };
+            if (categoryChanged) {
+                let newGeneralNotes = [...inspectionDataRef.current.generalNotes];
+                let newCategoryNotes = { ...inspectionDataRef.current.categoryNotes };
 
-                    if (categoryId === 'general') {
-                        newGeneralNotes = newGeneralNotes.filter(n => n.id !== originalNote.id);
-                    } else {
-                        newCategoryNotes[categoryId] = (newCategoryNotes[categoryId] || []).filter(n => n.id !== originalNote.id);
-                    }
-
-                    if (targetCat === 'general') {
-                        newGeneralNotes.push(updatedNote);
-                    } else {
-                        newCategoryNotes[targetCat] = [...(newCategoryNotes[targetCat] || []), updatedNote];
-                    }
-
-                    const fromName = categoryId === 'general' ? 'الملاحظات العامة' : customFindingCategories.find(c => c.id === categoryId)?.name || 'غير معروف';
-                    const toName = targetCat === 'general' ? 'الملاحظات العامة' : customFindingCategories.find(c => c.id === targetCat)?.name || 'غير معروف';
-                    const transferDetails = `${logDetails} وتم نقلها من قسم "${fromName}" إلى قسم "${toName}"`;
-
-                    addActivityLogEntry('تعديل ونقل ملاحظة', transferDetails, finalImageUrl, originalNote.id);
-                    setGeneralNotes(newGeneralNotes);
-                    setCategoryNotes(newCategoryNotes);
-
-                    if (request) {
-                        const newLog = createActivityLog('تعديل ونقل ملاحظة', transferDetails, finalImageUrl, originalNote.id);
-                        const newActivityLog = newLog ? [newLog, ...activityLog] : activityLog;
-                        const updatedRequest: Partial<InspectionRequest> & { id: string } = {
-                            id: request.id,
-                            general_notes: clean(newGeneralNotes) as Note[],
-                            category_notes: cleanCategoryNotes(newCategoryNotes),
-                            activity_log: newActivityLog,
-                            updated_at: new Date().toISOString()
-                        };
-                        updateRequest(updatedRequest).catch(err => console.error("Failed to save moved note:", err));
-                    }
+                if (categoryId === 'general') {
+                    newGeneralNotes = newGeneralNotes.filter(n => n.id !== originalNote.id);
                 } else {
-                    if (categoryId === 'general') {
-                        setGeneralNotes(prev => prev.map(n => n.id === originalNote.id ? updatedNote : n));
-                        addActivityLogEntry('تعديل ملاحظة عامة', logDetails, finalImageUrl, originalNote.id);
-                    } else {
-                        setCategoryNotes(prev => ({ ...prev, [categoryId]: prev[categoryId].map(n => n.id === originalNote.id ? updatedNote : n) }));
-                        const categoryName = customFindingCategories.find(c => c.id === categoryId)?.name || 'غير معروف';
-                        addActivityLogEntry('تعديل ملاحظة', `${logDetails} في قسم "${categoryName}"`, finalImageUrl, originalNote.id);
-                    }
-                    debouncedSave();
+                    newCategoryNotes[categoryId] = (newCategoryNotes[categoryId] || []).filter(n => n.id !== originalNote.id);
                 }
 
-                setIsEditNoteModalOpen(false);
-                setEditingNote(null);
-            }
+                if (targetCat === 'general') {
+                    newGeneralNotes.push(updatedNote);
+                } else {
+                    newCategoryNotes[targetCat] = [...(newCategoryNotes[targetCat] || []), updatedNote];
+                }
 
-            debouncedSave();
+                inspectionDataRef.current.generalNotes = newGeneralNotes;
+                inspectionDataRef.current.categoryNotes = newCategoryNotes;
+
+                const fromName = categoryId === 'general' ? 'الملاحظات العامة' : customFindingCategories.find(c => c.id === categoryId)?.name || 'غير معروف';
+                const toName = targetCat === 'general' ? 'الملاحظات العامة' : customFindingCategories.find(c => c.id === targetCat)?.name || 'غير معروف';
+                const transferDetails = `${logDetails} وتم نقلها من قسم "${fromName}" إلى قسم "${toName}"`;
+
+                const newLog = createActivityLog('تعديل ونقل ملاحظة', transferDetails, finalImageUrl, originalNote.id);
+                const nextLogs = newLog ? [newLog, ...inspectionDataRef.current.activityLog] : inspectionDataRef.current.activityLog;
+                if (newLog) {
+                    inspectionDataRef.current.activityLog = nextLogs;
+                }
+
+                if (isMounted.current) {
+                    setGeneralNotes(newGeneralNotes);
+                    setCategoryNotes(newCategoryNotes);
+                    if (newLog) setActivityLog(nextLogs);
+                    setIsEditNoteModalOpen(false);
+                    setEditingNote(null);
+                }
+
+                if (debounceTimeoutRef.current) {
+                    clearTimeout(debounceTimeoutRef.current);
+                    debounceTimeoutRef.current = null;
+                }
+                performSave(false, undefined, { activityLog: nextLogs }).catch(err => console.error("Failed to save moved note:", err));
+            } else {
+                if (categoryId === 'general') {
+                    inspectionDataRef.current.generalNotes = inspectionDataRef.current.generalNotes.map(n => n.id === originalNote.id ? updatedNote : n);
+                    if (isMounted.current) {
+                        setGeneralNotes(prev => prev.map(n => n.id === originalNote.id ? updatedNote : n));
+                    }
+                    addActivityLogEntry('تعديل ملاحظة عامة', logDetails, finalImageUrl, originalNote.id);
+                } else {
+                    inspectionDataRef.current.categoryNotes = {
+                        ...inspectionDataRef.current.categoryNotes,
+                        [categoryId]: (inspectionDataRef.current.categoryNotes[categoryId] || []).map(n => n.id === originalNote.id ? updatedNote : n)
+                    };
+                    if (isMounted.current) {
+                        setCategoryNotes(prev => ({ ...prev, [categoryId]: (prev[categoryId] || []).map(n => n.id === originalNote.id ? updatedNote : n) }));
+                    }
+                    const categoryName = customFindingCategories.find(c => c.id === categoryId)?.name || 'غير معروف';
+                    addActivityLogEntry('تعديل ملاحظة', `${logDetails} في قسم "${categoryName}"`, finalImageUrl, originalNote.id);
+                }
+
+                if (isMounted.current) {
+                    setIsEditNoteModalOpen(false);
+                    setEditingNote(null);
+                }
+                debouncedSave();
+            }
 
         } catch (error) {
             console.error("Edit failed:", error);
@@ -2132,6 +2937,16 @@ export const FillRequest: React.FC = () => {
                 status: 'error',
                 localFile: modalNoteFile || undefined
             };
+            pendingNoteUpsertsRef.current.set(originalNote.id, { sectionId: categoryId, note: errorNote, ts: Date.now() });
+
+            if (categoryId === 'general') {
+                inspectionDataRef.current.generalNotes = inspectionDataRef.current.generalNotes.map(n => n.id === originalNote.id ? errorNote : n);
+            } else {
+                inspectionDataRef.current.categoryNotes = {
+                    ...inspectionDataRef.current.categoryNotes,
+                    [categoryId]: (inspectionDataRef.current.categoryNotes[categoryId] || []).map(n => n.id === originalNote.id ? errorNote : n)
+                };
+            }
 
             if (isMounted.current) {
                 if (categoryId === 'general') {
@@ -2152,35 +2967,55 @@ export const FillRequest: React.FC = () => {
     // --- Update Callbacks for Review Mode ---
     const handleUpdateNoteFromReview = useCallback((updatedNote: Note, categoryId: string | 'general') => {
         if (isLocked) return;
-        const updateState = (note: Note) => {
-            // Ensure originalText is set if not already, to properly track changes
-            return { ...note, originalText: note.originalText || note.text, status: 'saving' as const };
+        const nowTs = Date.now();
+        lastInteractionRef.current = nowTs;
+        const savedNote: Note = {
+            ...updatedNote,
+            originalText: updatedNote.originalText || updatedNote.text,
+            status: 'saving'
         };
 
+        pendingNoteUpsertsRef.current.set(savedNote.id, { sectionId: categoryId, note: savedNote, ts: nowTs });
+        recentlyAddedNoteIdsRef.current.set(savedNote.id, nowTs);
+        pendingNoteDeletesRef.current.delete(savedNote.id);
+        deletedNoteIdsRef.current.delete(savedNote.id);
+
         if (categoryId === 'general') {
-            setGeneralNotes(prev => prev.map(n => n.id === updatedNote.id ? updateState(updatedNote) : n));
-            addActivityLogEntry('تعديل ملاحظة عامة (مراجعة)', `تم تعديل النص إلى "${updatedNote.text}"`, undefined, updatedNote.id);
+            inspectionDataRef.current.generalNotes = inspectionDataRef.current.generalNotes.map(n => n.id === savedNote.id ? savedNote : n);
+            setGeneralNotes(prev => prev.map(n => n.id === savedNote.id ? savedNote : n));
+            addActivityLogEntry('تعديل ملاحظة عامة (مراجعة)', `تم تعديل النص إلى "${savedNote.text}"`, undefined, savedNote.id);
         } else {
+            inspectionDataRef.current.categoryNotes = {
+                ...inspectionDataRef.current.categoryNotes,
+                [categoryId]: (inspectionDataRef.current.categoryNotes[categoryId] || []).map(n => n.id === savedNote.id ? savedNote : n)
+            };
             setCategoryNotes(prev => ({
                 ...prev,
-                [categoryId]: (prev[categoryId] || []).map(n => n.id === updatedNote.id ? updateState(updatedNote) : n)
+                [categoryId]: (prev[categoryId] || []).map(n => n.id === savedNote.id ? savedNote : n)
             }));
             const categoryName = customFindingCategories.find(c => c.id === categoryId)?.name || 'غير معروف';
-            addActivityLogEntry('تعديل ملاحظة (مراجعة)', `في قسم "${categoryName}" تم تعديل النص إلى "${updatedNote.text}"`, undefined, updatedNote.id);
+            addActivityLogEntry('تعديل ملاحظة (مراجعة)', `في قسم "${categoryName}" تم تعديل النص إلى "${savedNote.text}"`, undefined, savedNote.id);
         }
         debouncedSave();
     }, [addActivityLogEntry, customFindingCategories, debouncedSave, isLocked]);
 
     const handleUpdateFindingFromReview = useCallback((findingId: string, newValue: string) => {
         if (isLocked) return;
-        lastInteractionRef.current = Date.now();
-        recentlyAddedFindingIdsRef.current.set(findingId, Date.now());
+        const nowTs = Date.now();
+        lastInteractionRef.current = nowTs;
+        recentlyAddedFindingIdsRef.current.set(findingId, nowTs);
         deletedFindingIdsRef.current.delete(findingId);
-        setStructuredFindings(prev => {
-            const next = prev.map(sf => sf.findingId === findingId ? { ...sf, value: newValue, status: 'saving' as const } : sf);
-            inspectionDataRef.current.structuredFindings = next;
-            return next;
-        });
+        pendingFindingDeletesRef.current.delete(findingId);
+
+        const existingFinding = inspectionDataRef.current.structuredFindings.find(sf => sf.findingId === findingId);
+        if (existingFinding) {
+            const updatedFinding: StructuredFinding = { ...existingFinding, value: newValue, status: 'saving' };
+            pendingFindingUpsertsRef.current.set(findingId, { finding: updatedFinding, ts: nowTs });
+            inspectionDataRef.current.structuredFindings = inspectionDataRef.current.structuredFindings.map(sf =>
+                sf.findingId === findingId ? updatedFinding : sf
+            );
+            setStructuredFindings(prev => prev.map(sf => sf.findingId === findingId ? updatedFinding : sf));
+        }
         addActivityLogEntry('تعديل بند فحص (مراجعة)', `تم تعديل قيمة البند إلى "${newValue}"`, undefined, findingId);
         debouncedSave();
     }, [addActivityLogEntry, debouncedSave, isLocked]);
@@ -2195,43 +3030,53 @@ export const FillRequest: React.FC = () => {
             }
         } else { // type === 'finding'
             if (deletingFindingIds.has(item.id) || !request) return;
-            lastInteractionRef.current = Date.now();
-            deletedFindingIdsRef.current.set(item.id, Date.now());
+            const prevFindings = inspectionDataRef.current.structuredFindings;
+            const prevLogs = inspectionDataRef.current.activityLog;
+
+            const nowTs = Date.now();
+            lastInteractionRef.current = nowTs;
+            pendingFindingDeletesRef.current.set(item.id, { ts: nowTs, saved: false });
+            deletedFindingIdsRef.current.set(item.id, nowTs);
+            pendingFindingUpsertsRef.current.delete(item.id);
             recentlyAddedFindingIdsRef.current.delete(item.id);
             setDeletingFindingIds(prev => new Set(prev).add(item.id));
 
-            try {
-                if (debounceTimeoutRef.current) clearTimeout(debounceTimeoutRef.current);
-                const currentFindings = inspectionDataRef.current.structuredFindings;
-                const newStructuredFindings = currentFindings.filter(sf => sf.findingId !== item.id);
-                inspectionDataRef.current.structuredFindings = newStructuredFindings;
-                const categoryName = item.categoryName;
-                const newLog = createActivityLog('حذف بند فحص (مراجعة)', `تم حذف بند "${item.title}" من قسم "${categoryName}"`);
-                const newActivityLog = newLog ? [newLog, ...inspectionDataRef.current.activityLog] : inspectionDataRef.current.activityLog;
-                inspectionDataRef.current.activityLog = newActivityLog;
+            if (debounceTimeoutRef.current) {
+                clearTimeout(debounceTimeoutRef.current);
+                debounceTimeoutRef.current = null;
+            }
+            const newStructuredFindings = prevFindings.filter(sf => sf.findingId !== item.id);
+            inspectionDataRef.current.structuredFindings = newStructuredFindings;
+            const categoryName = item.categoryName;
+            const newLog = createActivityLog('حذف بند فحص (مراجعة)', `تم حذف بند "${item.title}" من قسم "${categoryName}"`);
+            const newActivityLog = newLog ? [newLog, ...prevLogs] : prevLogs;
+            inspectionDataRef.current.activityLog = newActivityLog;
 
-                setStructuredFindings(newStructuredFindings);
-                setActivityLog(newActivityLog);
+            setStructuredFindings(newStructuredFindings);
+            setActivityLog(newActivityLog);
 
-                performSave(false, undefined, {
-                    structuredFindings: newStructuredFindings,
-                    deletedFindingIds: [item.id],
-                    activityLog: newActivityLog
-                }).catch((e) => {
-                    console.error("Delete failed from review", e);
-                }).finally(() => {
-                    if (isMounted.current) {
-                        setDeletingFindingIds(prev => { const newSet = new Set(prev); newSet.delete(item.id); return newSet; });
-                    }
-                });
-            } catch (e) {
+            performSave(false, undefined, {
+                structuredFindings: newStructuredFindings,
+                deletedFindingIds: [item.id],
+                activityLog: newActivityLog
+            }).catch((e) => {
                 console.error("Delete failed from review", e);
+                pendingFindingDeletesRef.current.delete(item.id);
+                deletedFindingIdsRef.current.delete(item.id);
+                inspectionDataRef.current.structuredFindings = prevFindings;
+                inspectionDataRef.current.activityLog = prevLogs;
+                if (isMounted.current) {
+                    setStructuredFindings(prevFindings);
+                    setActivityLog(prevLogs);
+                }
+                addNotification({ title: 'خطأ', message: 'فشل حذف البند.', type: 'error' });
+            }).finally(() => {
                 if (isMounted.current) {
                     setDeletingFindingIds(prev => { const newSet = new Set(prev); newSet.delete(item.id); return newSet; });
                 }
-            }
+            });
         }
-    }, [handleRemoveGeneralNote, handleRemoveCategoryNote, request, deletingFindingIds, createActivityLog, performSave, isLocked]);
+    }, [handleRemoveGeneralNote, handleRemoveCategoryNote, request, deletingFindingIds, createActivityLog, performSave, isLocked, addNotification]);
 
 
     const openImagePreview = useCallback((imageUrl: string) => { setPreviewImageUrl(imageUrl); setIsPreviewModalOpen(true); }, []);
@@ -2258,34 +3103,130 @@ export const FillRequest: React.FC = () => {
     };
 
     const handleGoBack = async () => {
-        if (hasUnsavedChanges) {
-            showConfirmModal({
-                title: 'تغييرات غير محفوظة',
-                message: 'لديك تغييرات لم يتم حفظها. هل أنت متأكد من الخروج؟ ستفقد التعديلات الأخيرة.',
-                onConfirm: () => {
-                    if (debounceTimeoutRef.current) {
-                        clearTimeout(debounceTimeoutRef.current);
-                        debounceTimeoutRef.current = null;
+        const hasPending =
+            hasUnsavedChangesRef.current ||
+            Boolean(debounceTimeoutRef.current) ||
+            pendingNoteUpsertsRef.current.size > 0 ||
+            pendingFindingUpsertsRef.current.size > 0 ||
+            dirtyReorderSectionRef.current !== null;
+
+        if (hasPending && !isLockedRef.current) {
+            if (debounceTimeoutRef.current) {
+                clearTimeout(debounceTimeoutRef.current);
+                debounceTimeoutRef.current = null;
+            }
+            try {
+                await performSave();
+                goBack();
+                return;
+            } catch (err) {
+                showConfirmModal({
+                    title: 'تعذر حفظ التغييرات الأخيرة',
+                    message: 'فشل حفظ التغييرات الأخيرة على السيرفر. هل أنت متأكد من الخروج؟ (تم حفظ مسودة محلية على جهازك).',
+                    onConfirm: () => {
+                        goBack();
                     }
-                    hasUnsavedChangesRef.current = false;
-                    setHasUnsavedChanges(false);
-                    goBack();
+                });
+                return;
+            }
+        }
+        goBack();
+    };
+
+    const executePrintPreparation = async () => {
+        if (isPreparingPrintRef.current) return;
+        isPreparingPrintRef.current = true;
+        setPrintSaveError(null);
+        setPrintSaveModalState('saving');
+
+        try {
+            // 1. Wait for any in-flight note additions (e.g., compressing/uploading images) to finish
+            let safetyPasses = 0;
+            while (inFlightAddNotePromisesRef.current.size > 0 && safetyPasses < 5) {
+                safetyPasses++;
+                await Promise.allSettled(Array.from(inFlightAddNotePromisesRef.current));
+            }
+
+            // 2. Cancel pending debounce timer so changes flush immediately
+            if (debounceTimeoutRef.current) {
+                clearTimeout(debounceTimeoutRef.current);
+                debounceTimeoutRef.current = null;
+            }
+
+            // 3. Wait for any save currently running in parallel
+            if (activeSavePromiseRef.current) {
+                try {
+                    await activeSavePromiseRef.current;
+                } catch {
+                    // Handled by fresh save check below
                 }
-            });
-        } else {
-            goBack();
+            }
+
+            // 4. Flush all pending notes, findings, deletes, reorders, and failed items before navigating
+            if (!isLockedRef.current) {
+                const currentData = inspectionDataRef.current;
+                const hasSavingOrErrorItems =
+                    currentData.generalNotes.some(n => n.status === 'saving' || n.status === 'error') ||
+                    Object.values(currentData.categoryNotes).some(arr => (arr || []).some(n => n.status === 'saving' || n.status === 'error')) ||
+                    currentData.structuredFindings.some(f => f.status === 'saving' || f.status === 'error');
+
+                const hasPendingDeletes =
+                    Array.from(pendingNoteDeletesRef.current.values()).some(d => !d.saved) ||
+                    Array.from(pendingFindingDeletesRef.current.values()).some(d => !d.saved);
+
+                const needsSave =
+                    hasUnsavedChangesRef.current ||
+                    pendingNoteUpsertsRef.current.size > 0 ||
+                    pendingFindingUpsertsRef.current.size > 0 ||
+                    hasPendingDeletes ||
+                    dirtyReorderSectionRef.current !== null ||
+                    hasSavingOrErrorItems;
+
+                if (needsSave) {
+                    await performSave(false, undefined, {
+                        forceFetchBase: activePeersOnRequestRef.current.size > 0
+                    });
+                }
+
+                if (debounceTimeoutRef.current) {
+                    clearTimeout(debounceTimeoutRef.current);
+                    debounceTimeoutRef.current = null;
+                }
+
+                // Final safety pass in case another save had left items marked 'saving'
+                const postSaveData = inspectionDataRef.current;
+                const remainingUnsaved =
+                    pendingNoteUpsertsRef.current.size > 0 ||
+                    pendingFindingUpsertsRef.current.size > 0 ||
+                    postSaveData.generalNotes.some(n => n.status === 'saving' || n.status === 'error') ||
+                    Object.values(postSaveData.categoryNotes).some(arr => (arr || []).some(n => n.status === 'saving' || n.status === 'error')) ||
+                    postSaveData.structuredFindings.some(f => f.status === 'saving' || f.status === 'error');
+
+                if (remainingUnsaved) {
+                    await performSave(false, undefined, {
+                        forceFetchBase: activePeersOnRequestRef.current.size > 0
+                    });
+                }
+            }
+
+            if (!isMounted.current) return;
+
+            setHasUnsavedChanges(false);
+            hasUnsavedChangesRef.current = false;
+            setPrintSaveModalState('idle');
+            isPreparingPrintRef.current = false;
+            setPageRef.current('print-report', { skipUnsavedCheck: true });
+        } catch (error) {
+            console.error("Print save failed:", error);
+            if (!isMounted.current) return;
+            isPreparingPrintRef.current = false;
+            setPrintSaveError('تعذر حفظ جميع الملاحظات أو الصور في الخادم. يرجى التحقق من اتصال الإنترنت ثم المحاولة مرة أخرى.');
+            setPrintSaveModalState('error');
         }
     };
 
     const handlePreviewAndPrint = async () => {
-        const proceedToPrint = async () => {
-            if (!isLockedByStatus) {
-                const saved = await handleSave();
-                if (!saved) return;
-                await new Promise(resolve => setTimeout(resolve, 0));
-            }
-            setPageRef.current('print-report');
-        };
+        if (isPreparingPrintRef.current || printSaveModalState !== 'idle') return;
 
         // Find if any category lacks technicians
         const categoriesWithNoTechs = visibleFindingCategories.filter(cat => {
@@ -2297,12 +3238,14 @@ export const FillRequest: React.FC = () => {
             showConfirmModal({
                 title: 'تحديد الفنيين مطلوب',
                 message: `لم يتم تحديد فنيين للأقسام التالية: ${categoriesWithNoTechs.map(c => c.name).join('، ')}. هل تود المتابعة للطباعة بأي حال؟`,
-                onConfirm: proceedToPrint
+                onConfirm: () => {
+                    executePrintPreparation();
+                }
             });
             return;
         }
 
-        await proceedToPrint();
+        await executePrintPreparation();
     };
 
     const handleComplete = async () => {
@@ -2542,10 +3485,13 @@ export const FillRequest: React.FC = () => {
         });
 
         if (finalUniquePayload.length > 0) {
-            lastInteractionRef.current = Date.now();
+            const nowTs = Date.now();
+            lastInteractionRef.current = nowTs;
             finalUniquePayload.forEach(f => {
-                recentlyAddedFindingIdsRef.current.set(f.findingId, Date.now());
+                recentlyAddedFindingIdsRef.current.set(f.findingId, nowTs);
                 deletedFindingIdsRef.current.delete(f.findingId);
+                pendingFindingDeletesRef.current.delete(f.findingId);
+                pendingFindingUpsertsRef.current.set(f.findingId, { finding: f, ts: nowTs });
             });
             const nextFindings = [...currentFindings, ...finalUniquePayload];
             inspectionDataRef.current.structuredFindings = nextFindings;
@@ -2568,17 +3514,21 @@ export const FillRequest: React.FC = () => {
 
     const handleFindingValueChange = useCallback((findingId: string, newValue: string) => {
         if (isLocked) return;
-        lastInteractionRef.current = Date.now();
-        recentlyAddedFindingIdsRef.current.set(findingId, Date.now());
+        const nowTs = Date.now();
+        lastInteractionRef.current = nowTs;
+        recentlyAddedFindingIdsRef.current.set(findingId, nowTs);
         deletedFindingIdsRef.current.delete(findingId);
+        pendingFindingDeletesRef.current.delete(findingId);
 
         const finding = inspectionDataRef.current.structuredFindings.find(f => f.findingId === findingId);
-        setStructuredFindings(prev => {
-            const next = prev.map(sf => sf.findingId === findingId ? { ...sf, value: newValue, status: 'saving' as const } : sf);
-            inspectionDataRef.current.structuredFindings = next;
-            return next;
-        });
         if (finding) {
+            const updatedFinding: StructuredFinding = { ...finding, value: newValue, status: 'saving' };
+            pendingFindingUpsertsRef.current.set(findingId, { finding: updatedFinding, ts: nowTs });
+            inspectionDataRef.current.structuredFindings = inspectionDataRef.current.structuredFindings.map(sf =>
+                sf.findingId === findingId ? updatedFinding : sf
+            );
+            setStructuredFindings(prev => prev.map(sf => sf.findingId === findingId ? updatedFinding : sf));
+
             const categoryName = customFindingCategories.find(c => c.id === finding.categoryId)?.name || 'غير معروف';
             addActivityLogEntry('تعديل بند فحص', `تغيير قيمة البند "${finding.findingName}" إلى "${newValue}" في قسم "${categoryName}"`, undefined, findingId);
         }
@@ -2590,12 +3540,21 @@ export const FillRequest: React.FC = () => {
         if (!request) return;
 
         const currentFindings = inspectionDataRef.current.structuredFindings;
+        const prevLogs = inspectionDataRef.current.activityLog;
         const findingToDelete = currentFindings.find(sf => sf.findingId === findingId);
         if (!findingToDelete) return;
 
-        lastInteractionRef.current = Date.now();
-        deletedFindingIdsRef.current.set(findingId, Date.now());
+        const nowTs = Date.now();
+        lastInteractionRef.current = nowTs;
+        pendingFindingDeletesRef.current.set(findingId, { ts: nowTs, saved: false });
+        deletedFindingIdsRef.current.set(findingId, nowTs);
+        pendingFindingUpsertsRef.current.delete(findingId);
         recentlyAddedFindingIdsRef.current.delete(findingId);
+
+        if (debounceTimeoutRef.current) {
+            clearTimeout(debounceTimeoutRef.current);
+            debounceTimeoutRef.current = null;
+        }
 
         // 1. Optimistic UI update: Remove it immediately from state & ref
         const newStructuredFindings = currentFindings.filter(sf => sf.findingId !== findingId);
@@ -2605,16 +3564,27 @@ export const FillRequest: React.FC = () => {
         // 2. Add to activity log 
         const categoryName = customFindingCategories.find(c => c.id === findingToDelete.categoryId)?.name || 'غير معروف';
         const newLog = createActivityLog('حذف بند فحص', `تم حذف بند "${findingToDelete.findingName}" من قسم "${categoryName}"`);
-        const nextLogs = newLog ? [newLog, ...inspectionDataRef.current.activityLog] : inspectionDataRef.current.activityLog;
+        const nextLogs = newLog ? [newLog, ...prevLogs] : prevLogs;
         if (newLog) {
             inspectionDataRef.current.activityLog = nextLogs;
             setActivityLog(nextLogs);
         }
 
         // 3. IMMEDIATE SAVE with Override
-        performSave(false, undefined, { structuredFindings: newStructuredFindings, deletedFindingIds: [findingId], activityLog: nextLogs }).catch(() => {});
+        performSave(false, undefined, { structuredFindings: newStructuredFindings, deletedFindingIds: [findingId], activityLog: nextLogs }).catch((err) => {
+            console.error("Failed to remove finding:", err);
+            pendingFindingDeletesRef.current.delete(findingId);
+            deletedFindingIdsRef.current.delete(findingId);
+            inspectionDataRef.current.structuredFindings = currentFindings;
+            inspectionDataRef.current.activityLog = prevLogs;
+            if (isMounted.current) {
+                setStructuredFindings(currentFindings);
+                setActivityLog(prevLogs);
+            }
+            addNotification({ title: 'خطأ', message: 'فشل حذف البند.', type: 'error' });
+        });
 
-    }, [request, customFindingCategories, createActivityLog, isLocked, performSave]);
+    }, [request, customFindingCategories, createActivityLog, isLocked, performSave, addNotification]);
 
     const handleDeleteAllFindingsForCategory = (categoryId: string) => {
         if (isLocked) return;
@@ -2628,14 +3598,23 @@ export const FillRequest: React.FC = () => {
             onConfirm: () => {
                 if (!request) return;
 
-                lastInteractionRef.current = Date.now();
+                const nowTs = Date.now();
+                lastInteractionRef.current = nowTs;
+                if (debounceTimeoutRef.current) {
+                    clearTimeout(debounceTimeoutRef.current);
+                    debounceTimeoutRef.current = null;
+                }
+
                 const latestFindings = inspectionDataRef.current.structuredFindings;
+                const prevLogs = inspectionDataRef.current.activityLog;
                 const categoryName = customFindingCategories.find(c => c.id === categoryId)?.name || 'غير معروف';
                 const newStructuredFindings = latestFindings.filter(sf => sf.categoryId !== categoryId);
                 const deletedIds = latestFindings.filter(sf => sf.categoryId === categoryId).map(f => f.findingId);
 
                 deletedIds.forEach(id => {
-                    deletedFindingIdsRef.current.set(id, Date.now());
+                    pendingFindingDeletesRef.current.set(id, { ts: nowTs, saved: false });
+                    deletedFindingIdsRef.current.set(id, nowTs);
+                    pendingFindingUpsertsRef.current.delete(id);
                     recentlyAddedFindingIdsRef.current.delete(id);
                 });
 
@@ -2643,16 +3622,31 @@ export const FillRequest: React.FC = () => {
                 inspectionDataRef.current.structuredFindings = newStructuredFindings;
                 setStructuredFindings(newStructuredFindings);
                 const newLog = createActivityLog('حذف جماعي', `تم حذف جميع البنود من قسم "${categoryName}"`);
-                const nextLogs = newLog ? [newLog, ...inspectionDataRef.current.activityLog] : inspectionDataRef.current.activityLog;
+                const nextLogs = newLog ? [newLog, ...prevLogs] : prevLogs;
                 if (newLog) {
                     inspectionDataRef.current.activityLog = nextLogs;
                     setActivityLog(nextLogs);
                 }
 
                 // Immediate Save
-                performSave(false, undefined, { structuredFindings: newStructuredFindings, deletedFindingIds: deletedIds, activityLog: nextLogs }).catch(() => {});
-
-                addNotification({ title: 'نجاح', message: 'تم حذف البنود.', type: 'success' });
+                performSave(false, undefined, { structuredFindings: newStructuredFindings, deletedFindingIds: deletedIds, activityLog: nextLogs })
+                    .then(() => {
+                        addNotification({ title: 'نجاح', message: 'تم حذف البنود.', type: 'success' });
+                    })
+                    .catch((err) => {
+                        console.error("Failed to bulk delete findings:", err);
+                        deletedIds.forEach(id => {
+                            pendingFindingDeletesRef.current.delete(id);
+                            deletedFindingIdsRef.current.delete(id);
+                        });
+                        inspectionDataRef.current.structuredFindings = latestFindings;
+                        inspectionDataRef.current.activityLog = prevLogs;
+                        if (isMounted.current) {
+                            setStructuredFindings(latestFindings);
+                            setActivityLog(prevLogs);
+                        }
+                        addNotification({ title: 'خطأ', message: 'فشل حذف البنود.', type: 'error' });
+                    });
             }
         });
     };
@@ -2670,41 +3664,73 @@ export const FillRequest: React.FC = () => {
     const handleRetryAll = async () => {
         if (isLocked) return;
 
-        // 1. Visually reset status to 'saving' for all error items to show immediate response
+        const nowTs = Date.now();
         const updateStatus = <T extends { status?: 'saving' | 'saved' | 'error' }>(items: T[]): T[] => items.map(item => item.status === 'error' ? { ...item, status: 'saving' } : item);
 
-        setGeneralNotes(prev => updateStatus(prev));
-        setStructuredFindings(prev => updateStatus(prev));
-        setCategoryNotes(prev => {
-            const newMap = { ...prev };
-            for (const key in newMap) { newMap[key] = updateStatus(newMap[key]); }
-            return newMap;
+        const nextGen = updateStatus(inspectionDataRef.current.generalNotes);
+        nextGen.forEach(n => {
+            if (n.status === 'saving') pendingNoteUpsertsRef.current.set(n.id, { sectionId: 'general', note: n, ts: nowTs });
         });
+        inspectionDataRef.current.generalNotes = nextGen;
+
+        const nextFindings = updateStatus(inspectionDataRef.current.structuredFindings);
+        nextFindings.forEach(f => {
+            if (f.status === 'saving') pendingFindingUpsertsRef.current.set(f.findingId, { finding: f, ts: nowTs });
+        });
+        inspectionDataRef.current.structuredFindings = nextFindings;
+
+        const nextCats: Record<string, Note[]> = {};
+        for (const key in inspectionDataRef.current.categoryNotes) {
+            nextCats[key] = updateStatus(inspectionDataRef.current.categoryNotes[key] || []);
+            nextCats[key].forEach(n => {
+                if (n.status === 'saving') pendingNoteUpsertsRef.current.set(n.id, { sectionId: key, note: n, ts: nowTs });
+            });
+        }
+        inspectionDataRef.current.categoryNotes = nextCats;
+
+        setGeneralNotes(nextGen);
+        setStructuredFindings(nextFindings);
+        setCategoryNotes(nextCats);
         setVoiceMemos(prev => {
             const newMap = { ...prev };
             for (const key in newMap) { newMap[key] = updateStatus(newMap[key]); }
+            inspectionDataRef.current.voiceMemos = newMap;
             return newMap;
         });
 
-        // 2. Perform the actual save
         await performSave();
     };
 
     const handleRetryItem = useCallback(async (id: string, type: 'note' | 'finding' | 'voice', categoryId?: string | 'general') => {
         if (isLocked) return;
 
+        const nowTs = Date.now();
         if (type === 'note') {
             if (categoryId === 'general') {
+                const nextGen = inspectionDataRef.current.generalNotes.map(n => n.id === id ? { ...n, status: 'saving' as const } : n);
+                const retried = nextGen.find(n => n.id === id);
+                if (retried) pendingNoteUpsertsRef.current.set(id, { sectionId: 'general', note: retried, ts: nowTs });
+                inspectionDataRef.current.generalNotes = nextGen;
                 setGeneralNotes(prev => prev.map(n => n.id === id ? { ...n, status: 'saving' } : n));
             } else if (categoryId) {
+                const nextList = (inspectionDataRef.current.categoryNotes[categoryId] || []).map(n => n.id === id ? { ...n, status: 'saving' as const } : n);
+                const retried = nextList.find(n => n.id === id);
+                if (retried) pendingNoteUpsertsRef.current.set(id, { sectionId: categoryId, note: retried, ts: nowTs });
+                inspectionDataRef.current.categoryNotes = { ...inspectionDataRef.current.categoryNotes, [categoryId]: nextList };
                 setCategoryNotes(prev => ({ ...prev, [categoryId]: (prev[categoryId] || []).map(n => n.id === id ? { ...n, status: 'saving' } : n) }));
             }
         } else if (type === 'finding') {
+            const nextFindings = inspectionDataRef.current.structuredFindings.map(sf => sf.findingId === id ? { ...sf, status: 'saving' as const } : sf);
+            const retried = nextFindings.find(f => f.findingId === id);
+            if (retried) pendingFindingUpsertsRef.current.set(id, { finding: retried, ts: nowTs });
+            inspectionDataRef.current.structuredFindings = nextFindings;
             setStructuredFindings(prev => prev.map(sf => sf.findingId === id ? { ...sf, status: 'saving' } : sf));
         } else if (type === 'voice') {
             setVoiceMemos(prev => {
                 if (!categoryId || categoryId === 'general') return prev;
-                return { ...prev, [categoryId]: (prev[categoryId] || []).map(m => m.id === id ? { ...m, status: 'saving' } : m) };
+                const next = { ...prev, [categoryId]: (prev[categoryId] || []).map(m => m.id === id ? { ...m, status: 'saving' as const } : m) };
+                inspectionDataRef.current.voiceMemos = next;
+                return next;
             });
         }
 
@@ -2895,19 +3921,34 @@ export const FillRequest: React.FC = () => {
             return;
         }
 
+        const nowTs = Date.now();
+        lastInteractionRef.current = nowTs;
+
         const updateLogic = (notes: Note[]) => notes.map(note => {
             if (idsToColor.has(note.id)) {
-                return { ...note, highlightColor: color === null ? undefined : color, status: 'saving' as const };
+                const updated: Note = { ...note, highlightColor: color === null ? undefined : color, status: 'saving' as const };
+                pendingNoteUpsertsRef.current.set(note.id, { sectionId: activeSection, note: updated, ts: nowTs });
+                recentlyAddedNoteIdsRef.current.set(note.id, nowTs);
+                pendingNoteDeletesRef.current.delete(note.id);
+                deletedNoteIdsRef.current.delete(note.id);
+                return updated;
             }
             return note;
         });
 
         if (activeSection === 'general') {
-            setGeneralNotes(prev => updateLogic(prev));
+            const nextGen = updateLogic(inspectionDataRef.current.generalNotes);
+            inspectionDataRef.current.generalNotes = nextGen;
+            setGeneralNotes(nextGen);
         } else {
+            const nextList = updateLogic(inspectionDataRef.current.categoryNotes[activeSection] || []);
+            inspectionDataRef.current.categoryNotes = {
+                ...inspectionDataRef.current.categoryNotes,
+                [activeSection]: nextList
+            };
             setCategoryNotes(prev => ({
                 ...prev,
-                [activeSection]: updateLogic(prev[activeSection] || [])
+                [activeSection]: nextList
             }));
         }
 
@@ -2946,9 +3987,15 @@ export const FillRequest: React.FC = () => {
         const backup = reorderBackup[sectionId];
         if (backup) {
             if (sectionId === 'general') {
-                const systemNotes = generalNotes.filter(n => n.text === '__HANDWRITTEN_REPORT_TRUE__');
-                setGeneralNotes([...backup, ...systemNotes]);
+                const systemNotes = inspectionDataRef.current.generalNotes.filter(n => n.text === '__HANDWRITTEN_REPORT_TRUE__');
+                const restored = [...backup, ...systemNotes];
+                inspectionDataRef.current.generalNotes = restored;
+                setGeneralNotes(restored);
             } else {
+                inspectionDataRef.current.categoryNotes = {
+                    ...inspectionDataRef.current.categoryNotes,
+                    [sectionId]: backup
+                };
                 setCategoryNotes(prev => ({ ...prev, [sectionId]: backup }));
             }
         }
@@ -2967,23 +4014,23 @@ export const FillRequest: React.FC = () => {
         setLastMovedNoteId(null);
         setLastMoveDirection(null);
 
+        dirtyReorderSectionRef.current = sectionId;
         const catName = sectionId === 'general' ? 'الملاحظات العامة' : (requestCategories.find(c => c.id === sectionId)?.name || 'غير معروف');
         const details = `تم حفظ ترتيب الملاحظات في قسم "${catName}"`;
-        addActivityLogEntry('حفظ ترتيب الملاحظات', details);
+        const newLog = createActivityLog('حفظ ترتيب الملاحظات', details);
+        const nextLogs = newLog ? [newLog, ...inspectionDataRef.current.activityLog] : inspectionDataRef.current.activityLog;
+        if (newLog) {
+            inspectionDataRef.current.activityLog = nextLogs;
+            setActivityLog(nextLogs);
+        }
 
         if (request) {
-            const updatedGeneral = clean(generalNotes) as Note[];
-            const updatedCategories = cleanCategoryNotes(categoryNotes);
-
-            const updatedRequest: Partial<InspectionRequest> & { id: string } = {
-                id: request.id,
-                general_notes: updatedGeneral,
-                category_notes: updatedCategories,
-                updated_at: new Date().toISOString()
-            };
-
+            if (debounceTimeoutRef.current) {
+                clearTimeout(debounceTimeoutRef.current);
+                debounceTimeoutRef.current = null;
+            }
             try {
-                await updateRequest(updatedRequest);
+                await performSave(false, undefined, { reorderSection: sectionId, activityLog: nextLogs });
                 addNotification({ title: 'تم حفظ الترتيب', message: `تم حفظ ترتيب الملاحظات في قسم ${catName} بنجاح`, type: 'success' });
             } catch (err) {
                 console.error("Failed to save reordered notes:", err);
@@ -3008,7 +4055,9 @@ export const FillRequest: React.FC = () => {
 
     const handleReorderNote = (categoryId: string | 'general', fromIndex: number, toIndex: number) => {
         if (isLocked) return;
-        const notesList = categoryId === 'general' ? generalNotes : (categoryNotes[categoryId] || []);
+        const notesList = categoryId === 'general'
+            ? inspectionDataRef.current.generalNotes
+            : (inspectionDataRef.current.categoryNotes[categoryId] || []);
         const filteredList = notesList.filter(n => n.text !== '__HANDWRITTEN_REPORT_TRUE__');
         if (fromIndex < 0 || fromIndex >= filteredList.length || toIndex < 0 || toIndex >= filteredList.length || fromIndex === toIndex) {
             return;
@@ -3019,9 +4068,15 @@ export const FillRequest: React.FC = () => {
         reordered.splice(toIndex, 0, movedItem);
 
         if (categoryId === 'general') {
-            const systemNotes = generalNotes.filter(n => n.text === '__HANDWRITTEN_REPORT_TRUE__');
-            setGeneralNotes([...reordered, ...systemNotes]);
+            const systemNotes = notesList.filter(n => n.text === '__HANDWRITTEN_REPORT_TRUE__');
+            const nextGen = [...reordered, ...systemNotes];
+            inspectionDataRef.current.generalNotes = nextGen;
+            setGeneralNotes(nextGen);
         } else {
+            inspectionDataRef.current.categoryNotes = {
+                ...inspectionDataRef.current.categoryNotes,
+                [categoryId]: reordered
+            };
             setCategoryNotes(prev => ({ ...prev, [categoryId]: reordered }));
         }
 
@@ -3039,6 +4094,7 @@ export const FillRequest: React.FC = () => {
 
         // Only auto-save if not in reorder mode (e.g. if invoked outside)
         if (!reorderMode[categoryId]) {
+            dirtyReorderSectionRef.current = categoryId;
             const catName = categoryId === 'general' ? 'الملاحظات العامة' : customFindingCategories.find(c => c.id === categoryId)?.name || 'غير معروف';
             addActivityLogEntry('إعادة ترتيب ملاحظة', `تم تغيير ترتيب الملاحظة "${movedItem.text.substring(0, 30)}..." في قسم "${catName}"`, undefined, movedItem.id);
             debouncedSave();
@@ -3089,8 +4145,8 @@ export const FillRequest: React.FC = () => {
         if (isLocked || fromCategoryId === toCategoryId) return;
 
         let noteToMove: Note | undefined;
-        let newFromGeneral = [...generalNotes];
-        let newFromCategories = { ...categoryNotes };
+        let newFromGeneral = [...inspectionDataRef.current.generalNotes];
+        let newFromCategories = { ...inspectionDataRef.current.categoryNotes };
 
         if (fromCategoryId === 'general') {
             noteToMove = newFromGeneral.find(n => n.id === noteId);
@@ -3102,11 +4158,18 @@ export const FillRequest: React.FC = () => {
 
         if (!noteToMove) return;
 
+        const nowTs = Date.now();
+        lastInteractionRef.current = nowTs;
         const updatedMovedNote: Note = {
             ...noteToMove,
             categoryId: toCategoryId,
             status: 'saving'
         };
+
+        pendingNoteUpsertsRef.current.set(updatedMovedNote.id, { sectionId: toCategoryId, note: updatedMovedNote, ts: nowTs });
+        recentlyAddedNoteIdsRef.current.set(updatedMovedNote.id, nowTs);
+        pendingNoteDeletesRef.current.delete(updatedMovedNote.id);
+        deletedNoteIdsRef.current.delete(updatedMovedNote.id);
 
         if (toCategoryId === 'general') {
             newFromGeneral.push(updatedMovedNote);
@@ -3118,22 +4181,24 @@ export const FillRequest: React.FC = () => {
         const toName = toCategoryId === 'general' ? 'الملاحظات العامة' : customFindingCategories.find(c => c.id === toCategoryId)?.name || 'غير معروف';
         const details = `تم نقل ملاحظة "${noteToMove.text.substring(0, 30)}..." من قسم "${fromName}" إلى قسم "${toName}"`;
 
-        addActivityLogEntry('نقل ملاحظة', details, noteToMove.image, noteToMove.id);
+        const newLog = createActivityLog('نقل ملاحظة', details, noteToMove.image, noteToMove.id);
+        const newActivityLog = newLog ? [newLog, ...inspectionDataRef.current.activityLog] : inspectionDataRef.current.activityLog;
+
+        inspectionDataRef.current.generalNotes = newFromGeneral;
+        inspectionDataRef.current.categoryNotes = newFromCategories;
+        if (newLog) inspectionDataRef.current.activityLog = newActivityLog;
+
         setGeneralNotes(newFromGeneral);
         setCategoryNotes(newFromCategories);
+        if (newLog) setActivityLog(newActivityLog);
 
         if (request) {
-            const newLog = createActivityLog('نقل ملاحظة', details, noteToMove.image, noteToMove.id);
-            const newActivityLog = newLog ? [newLog, ...activityLog] : activityLog;
-            const updatedRequest: Partial<InspectionRequest> & { id: string } = {
-                id: request.id,
-                general_notes: clean(newFromGeneral) as Note[],
-                category_notes: cleanCategoryNotes(newFromCategories),
-                activity_log: newActivityLog,
-                updated_at: new Date().toISOString()
-            };
+            if (debounceTimeoutRef.current) {
+                clearTimeout(debounceTimeoutRef.current);
+                debounceTimeoutRef.current = null;
+            }
             try {
-                await updateRequest(updatedRequest);
+                await performSave(false, undefined, { activityLog: newActivityLog });
                 addNotification({ title: 'تم النقل بنجاح', message: `تم نقل الملاحظة إلى ${toName}`, type: 'success' });
             } catch (err) {
                 console.error("Failed to move note:", err);
@@ -3151,14 +4216,17 @@ export const FillRequest: React.FC = () => {
             return;
         }
 
-        let newFromGeneral = [...generalNotes];
-        let newFromCategories = { ...categoryNotes };
+        const nowTs = Date.now();
+        lastInteractionRef.current = nowTs;
+        let newFromGeneral = [...inspectionDataRef.current.generalNotes];
+        let newFromCategories = { ...inspectionDataRef.current.categoryNotes };
         const notesToMove: Note[] = [];
 
         if (fromCategoryId === 'general') {
             newFromGeneral = newFromGeneral.filter(n => {
                 if (selectedSet.has(n.id)) {
-                    notesToMove.push({ ...n, categoryId: toCategoryId, status: 'saving' });
+                    const moved: Note = { ...n, categoryId: toCategoryId, status: 'saving' };
+                    notesToMove.push(moved);
                     return false;
                 }
                 return true;
@@ -3166,7 +4234,8 @@ export const FillRequest: React.FC = () => {
         } else {
             newFromCategories[fromCategoryId] = (newFromCategories[fromCategoryId] || []).filter(n => {
                 if (selectedSet.has(n.id)) {
-                    notesToMove.push({ ...n, categoryId: toCategoryId, status: 'saving' });
+                    const moved: Note = { ...n, categoryId: toCategoryId, status: 'saving' };
+                    notesToMove.push(moved);
                     return false;
                 }
                 return true;
@@ -3174,6 +4243,13 @@ export const FillRequest: React.FC = () => {
         }
 
         if (notesToMove.length === 0) return;
+
+        notesToMove.forEach(moved => {
+            pendingNoteUpsertsRef.current.set(moved.id, { sectionId: toCategoryId, note: moved, ts: nowTs });
+            recentlyAddedNoteIdsRef.current.set(moved.id, nowTs);
+            pendingNoteDeletesRef.current.delete(moved.id);
+            deletedNoteIdsRef.current.delete(moved.id);
+        });
 
         if (toCategoryId === 'general') {
             newFromGeneral = [...newFromGeneral, ...notesToMove];
@@ -3185,9 +4261,16 @@ export const FillRequest: React.FC = () => {
         const toName = toCategoryId === 'general' ? 'الملاحظات العامة' : (requestCategories.find(c => c.id === toCategoryId)?.name || 'غير معروف');
         const details = `تم نقل ${notesToMove.length} ملاحظة من قسم "${fromName}" إلى قسم "${toName}"`;
 
-        addActivityLogEntry('نقل ملاحظات جماعي', details);
+        const newLog = createActivityLog('نقل ملاحظات جماعي', details);
+        const newActivityLog = newLog ? [newLog, ...inspectionDataRef.current.activityLog] : inspectionDataRef.current.activityLog;
+
+        inspectionDataRef.current.generalNotes = newFromGeneral;
+        inspectionDataRef.current.categoryNotes = newFromCategories;
+        if (newLog) inspectionDataRef.current.activityLog = newActivityLog;
+
         setGeneralNotes(newFromGeneral);
         setCategoryNotes(newFromCategories);
+        if (newLog) setActivityLog(newActivityLog);
 
         // Clear multi-select state and move mode
         setSelectedNoteIds(prev => ({ ...prev, [fromCategoryId]: new Set() }));
@@ -3197,17 +4280,12 @@ export const FillRequest: React.FC = () => {
         setIsBulkMoveDropdownOpen(false);
 
         if (request) {
-            const newLog = createActivityLog('نقل ملاحظات جماعي', details);
-            const newActivityLog = newLog ? [newLog, ...activityLog] : activityLog;
-            const updatedRequest: Partial<InspectionRequest> & { id: string } = {
-                id: request.id,
-                general_notes: clean(newFromGeneral) as Note[],
-                category_notes: cleanCategoryNotes(newFromCategories),
-                activity_log: newActivityLog,
-                updated_at: new Date().toISOString()
-            };
+            if (debounceTimeoutRef.current) {
+                clearTimeout(debounceTimeoutRef.current);
+                debounceTimeoutRef.current = null;
+            }
             try {
-                await updateRequest(updatedRequest);
+                await performSave(false, undefined, { activityLog: newActivityLog });
                 addNotification({ title: 'تم النقل بنجاح', message: `تم نقل ${notesToMove.length} ملاحظة إلى قسم ${toName}`, type: 'success' });
             } catch (err) {
                 console.error("Failed to move notes in bulk:", err);
@@ -4078,10 +5156,13 @@ export const FillRequest: React.FC = () => {
                             });
 
                             if (finalUniqueFindings.length > 0) {
-                                lastInteractionRef.current = Date.now();
+                                const nowTs = Date.now();
+                                lastInteractionRef.current = nowTs;
                                 finalUniqueFindings.forEach(f => {
-                                    recentlyAddedFindingIdsRef.current.set(f.findingId, Date.now());
+                                    recentlyAddedFindingIdsRef.current.set(f.findingId, nowTs);
                                     deletedFindingIdsRef.current.delete(f.findingId);
+                                    pendingFindingDeletesRef.current.delete(f.findingId);
+                                    pendingFindingUpsertsRef.current.set(f.findingId, { finding: f, ts: nowTs });
                                 });
 
                                 const nextFindings = [...currentFindings, ...finalUniqueFindings];
@@ -4187,6 +5268,14 @@ export const FillRequest: React.FC = () => {
                         <AlertTriangleIcon className="w-5 h-5" />
                         تنبيه: التقرير مختوم بـ "لم يكتمل الفحص بطلب العميل"
                     </div>
+                </div>
+            )}
+            {activePeersOnRequest.length > 0 && !isLocked && (
+                <div className="w-full bg-indigo-50 dark:bg-indigo-950/60 border-b border-indigo-200 dark:border-indigo-800/70 text-indigo-900 dark:text-indigo-200 text-xs sm:text-sm py-1.5 px-4 flex items-center justify-center gap-2 z-20">
+                    <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse flex-shrink-0" />
+                    <span className="font-semibold">
+                        يعمل معك الآن على هذا الطلب: {activePeersOnRequest.map(p => p.name).join('، ')}
+                    </span>
                 </div>
             )}
 
@@ -4533,7 +5622,7 @@ export const FillRequest: React.FC = () => {
                                     مراجعة
                                 </Button>
                                 {can('print_request') && (
-                                    <Button onClick={handlePreviewAndPrint} className="flex-1 sm:flex-none bg-purple-600 hover:bg-purple-700 text-white shadow-md hover:shadow-lg transition-all">
+                                    <Button onClick={handlePreviewAndPrint} disabled={printSaveModalState !== 'idle'} className="flex-1 sm:flex-none bg-purple-600 hover:bg-purple-700 text-white shadow-md hover:shadow-lg transition-all">
                                         طباعة التقرير
                                     </Button>
                                 )}
@@ -4554,6 +5643,7 @@ export const FillRequest: React.FC = () => {
                         onPrint={handlePreviewAndPrint}
                         onComplete={can('mark_request_complete') ? handleComplete : undefined}
                         isCompleting={isCompleting}
+                        isPrintPreparing={printSaveModalState !== 'idle'}
                         onToggleStamp={handleToggleStamp}
                         reportStamps={request?.report_stamps}
                         canChangeStatus={!isLockedByStatus && can('change_request_status')}
@@ -4673,7 +5763,7 @@ export const FillRequest: React.FC = () => {
             <ReviewModeModal
                 isOpen={isReviewModalOpen}
                 onClose={() => setIsReviewModalOpen(false)}
-                request={request}
+                request={liveRequestForReview || request}
                 categories={customFindingCategories}
                 predefinedFindings={predefinedFindings}
                 onUpdateNote={handleUpdateNoteFromReview}
@@ -4998,7 +6088,7 @@ export const FillRequest: React.FC = () => {
             <button
                 type="button"
                 onClick={() => setIsTodayRequestsDrawerOpen(true)}
-                className="hidden md:flex fixed left-0 top-60 sm:top-64 z-40 bg-blue-600 hover:bg-blue-700 text-white py-2.5 px-2.5 rounded-r-2xl shadow-2xl items-center gap-2 transition-all duration-300 hover:pr-3.5 group cursor-pointer border-y border-r border-blue-400/40"
+                className="hidden md:flex fixed left-0 top-60 sm:top-64 z-[45] bg-blue-600 hover:bg-blue-700 text-white py-2.5 px-2.5 rounded-r-2xl shadow-2xl items-center gap-2 transition-all duration-300 hover:pr-3.5 group cursor-pointer border-y border-r border-blue-400/40"
                 title="فتح درج استعلام طلبات اليوم"
             >
                 <ClipboardListIcon className="w-5 h-5 animate-pulse" />
@@ -5013,6 +6103,64 @@ export const FillRequest: React.FC = () => {
                 onClose={() => setIsTodayRequestsDrawerOpen(false)}
                 currentRequestId={request.id}
             />
+
+            {/* Non-dismissible Saving Before Print Overlay */}
+            {printSaveModalState !== 'idle' && (
+                <div className="fixed inset-0 z-[120] bg-slate-900/70 backdrop-blur-sm flex items-center justify-center p-4 animate-fade-in">
+                    <div className="bg-white dark:bg-slate-800 rounded-2xl shadow-2xl border border-slate-200 dark:border-slate-700 max-w-sm w-full p-6 text-center">
+                        {printSaveModalState === 'saving' ? (
+                            <div className="flex flex-col items-center gap-4">
+                                <div className="relative w-16 h-16 flex items-center justify-center">
+                                    <div className="w-16 h-16 border-4 border-purple-100 dark:border-purple-900/40 rounded-full"></div>
+                                    <div className="w-16 h-16 border-4 border-purple-600 border-t-transparent rounded-full animate-spin absolute inset-0"></div>
+                                    <Icon name="save" className="w-6 h-6 text-purple-600 dark:text-purple-400" />
+                                </div>
+                                <div>
+                                    <h3 className="text-lg font-black text-slate-800 dark:text-white mb-1.5">
+                                        جاري الحفظ وتجهيز التقرير...
+                                    </h3>
+                                    <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
+                                        يتم الآن حفظ جميع الملاحظات والصور الأخيرة لضمان ظهورها كاملة في التقرير، يرجى الانتظار...
+                                    </p>
+                                </div>
+                            </div>
+                        ) : (
+                            <div className="flex flex-col items-center gap-4">
+                                <div className="w-14 h-14 rounded-full bg-red-100 dark:bg-red-900/30 text-red-600 dark:text-red-400 flex items-center justify-center">
+                                    <WifiOffIcon className="w-7 h-7" />
+                                </div>
+                                <div>
+                                    <h3 className="text-lg font-black text-slate-800 dark:text-white mb-1.5">
+                                        تعذر حفظ التغييرات الأخيرة
+                                    </h3>
+                                    <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
+                                        {printSaveError || 'حدث خطأ أثناء حفظ البيانات. يرجى المحاولة مرة أخرى.'}
+                                    </p>
+                                </div>
+                                <div className="flex flex-col sm:flex-row gap-2.5 w-full pt-2">
+                                    <Button
+                                        onClick={executePrintPreparation}
+                                        className="flex-1 bg-purple-600 hover:bg-purple-700 text-white"
+                                        leftIcon={<RefreshCwIcon className="w-4 h-4" />}
+                                    >
+                                        إعادة المحاولة
+                                    </Button>
+                                    <Button
+                                        variant="secondary"
+                                        onClick={() => {
+                                            setPrintSaveModalState('idle');
+                                            setPrintSaveError(null);
+                                        }}
+                                        className="flex-1"
+                                    >
+                                        إلغاء والعودة للطلب
+                                    </Button>
+                                </div>
+                            </div>
+                        )}
+                    </div>
+                </div>
+            )}
         </div>
     );
 };

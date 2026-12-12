@@ -402,7 +402,7 @@ const formatArabicDateTime = (date: Date) => {
 
 const PrintReport: React.FC = () => {
     const { 
-        selectedRequestId, requests, clients, cars, carMakes, 
+        selectedRequestId, requests, searchedRequests, lastUpdatedRequest, clients, cars, carMakes, 
         carModels, inspectionTypes, setPage, predefinedFindings, 
         customFindingCategories, settings, addNotification, goBack,
         fetchAndUpdateSingleRequest, updateRequest, uploadImage, deleteImage, authUser, technicians, employees, sendWhatsAppMessage,
@@ -413,62 +413,207 @@ const PrintReport: React.FC = () => {
     const [directRequest, setDirectRequest] = useState<InspectionRequest | null>(null);
     const [directClient, setDirectClient] = useState<Client | null>(null);
     const [directCar, setDirectCar] = useState<Car | null>(null);
-    const storeRequest = requests.find(r => r.id === selectedRequestId);
-    
+    const storeRequest = requests.find(r => r.id === selectedRequestId) || searchedRequests?.find(r => r.id === selectedRequestId);
+
+    const lastFullSyncUpdatedAtRef = useRef<string | null>(null);
+    const fallbackFetchTimerRef = useRef<number | null>(null);
+    const lastVisibilityFetchAtRef = useRef<number>(0);
+
+    const syncClientAndCarForRequest = useCallback(async (fullReq: InspectionRequest, isActiveCheck?: () => boolean) => {
+        if (fullReq.client_id) {
+            const localClient = clients.find(c => c.id === fullReq.client_id);
+            if (localClient) {
+                setDirectClient(localClient);
+            } else {
+                const { data: cData } = await supabase.from('clients').select('*').eq('id', fullReq.client_id).maybeSingle();
+                if ((!isActiveCheck || isActiveCheck()) && cData) setDirectClient(cData as Client);
+            }
+        }
+        if (fullReq.car_id) {
+            const localCar = cars.find(c => c.id === fullReq.car_id);
+            if (localCar) {
+                setDirectCar(localCar);
+            } else {
+                const { data: carData } = await supabase.from('cars').select('*').eq('id', fullReq.car_id).maybeSingle();
+                if ((!isActiveCheck || isActiveCheck()) && carData) setDirectCar(carData as Car);
+            }
+        }
+    }, [clients, cars]);
+
+    const applyIncomingRequestPatch = useCallback((incoming: Partial<InspectionRequest> & { id: string }, isFullRow: boolean) => {
+        let parsedAssignments = incoming.technician_assignments as any;
+        if (typeof parsedAssignments === 'string') {
+            try { parsedAssignments = JSON.parse(parsedAssignments); } catch (e) {}
+        }
+
+        if (isFullRow && incoming.updated_at) {
+            lastFullSyncUpdatedAtRef.current = incoming.updated_at;
+            if (fallbackFetchTimerRef.current) {
+                clearTimeout(fallbackFetchTimerRef.current);
+                fallbackFetchTimerRef.current = null;
+            }
+        }
+
+        setDirectRequest(prev => {
+            if (!prev) return { ...incoming, ...(parsedAssignments !== undefined ? { technician_assignments: parsedAssignments } : {}) } as InspectionRequest;
+            return {
+                ...prev,
+                ...incoming,
+                category_notes: incoming.category_notes !== undefined ? incoming.category_notes : prev.category_notes,
+                general_notes: incoming.general_notes !== undefined ? incoming.general_notes : prev.general_notes,
+                structured_findings: incoming.structured_findings !== undefined ? incoming.structured_findings : prev.structured_findings,
+                attached_files: incoming.attached_files !== undefined ? incoming.attached_files : prev.attached_files,
+                technician_assignments: parsedAssignments !== undefined ? parsedAssignments : prev.technician_assignments,
+                report_stamps: incoming.report_stamps !== undefined ? incoming.report_stamps : prev.report_stamps,
+                activity_log: incoming.activity_log !== undefined ? incoming.activity_log : prev.activity_log,
+                inspection_data: incoming.inspection_data !== undefined ? incoming.inspection_data : prev.inspection_data,
+            } as InspectionRequest;
+        });
+    }, []);
+
+    const fetchFreshPrintRequest = useCallback(async (isActiveCheck?: () => boolean) => {
+        if (!selectedRequestId) return;
+        try {
+            const { data, error } = await supabase
+                .from('inspection_requests')
+                .select('*')
+                .eq('id', selectedRequestId)
+                .maybeSingle();
+
+            if (isActiveCheck && !isActiveCheck()) return;
+            if (data && !error) {
+                const fullReq = data as InspectionRequest;
+                applyIncomingRequestPatch(fullReq, true);
+                setIsDataReady(true);
+                await syncClientAndCarForRequest(fullReq, isActiveCheck);
+            }
+        } catch (err) {
+            console.warn('PrintReport fresh fetch warning:', err);
+        }
+    }, [selectedRequestId, applyIncomingRequestPatch, syncClientAndCarForRequest]);
+
     // Sync updates from storeRequest whenever AppContext updates via Realtime
     useEffect(() => {
         if (!storeRequest) return;
-        setDirectRequest(prev => {
-            if (!prev) return storeRequest;
-            return {
-                ...prev,
-                ...storeRequest,
-                category_notes: storeRequest.category_notes !== undefined ? storeRequest.category_notes : prev.category_notes,
-                general_notes: storeRequest.general_notes !== undefined ? storeRequest.general_notes : prev.general_notes,
-                structured_findings: storeRequest.structured_findings !== undefined ? storeRequest.structured_findings : prev.structured_findings,
-                attached_files: storeRequest.attached_files !== undefined ? storeRequest.attached_files : prev.attached_files,
-                technician_assignments: storeRequest.technician_assignments !== undefined ? storeRequest.technician_assignments : prev.technician_assignments,
-                report_stamps: storeRequest.report_stamps !== undefined ? storeRequest.report_stamps : prev.report_stamps,
-                activity_log: storeRequest.activity_log !== undefined ? storeRequest.activity_log : prev.activity_log,
-                inspection_data: storeRequest.inspection_data !== undefined ? storeRequest.inspection_data : prev.inspection_data,
-            };
-        });
-    }, [storeRequest]);
+        const hasFullContent = storeRequest.category_notes !== undefined && storeRequest.general_notes !== undefined;
+        applyIncomingRequestPatch(storeRequest, hasFullContent);
+    }, [storeRequest, applyIncomingRequestPatch]);
 
-    // Dedicated real-time Supabase postgres_changes channel for instant sync across devices without refresh
+    // Also sync from lastUpdatedRequest (covers requests opened from Archive/Search or standalone print tab)
+    useEffect(() => {
+        if (!lastUpdatedRequest || !selectedRequestId || lastUpdatedRequest.id !== selectedRequestId) return;
+        const hasFullContent = lastUpdatedRequest.general_notes !== undefined || lastUpdatedRequest.category_notes !== undefined;
+        applyIncomingRequestPatch(lastUpdatedRequest, hasFullContent);
+
+        if (hasFullContent) {
+            syncClientAndCarForRequest(lastUpdatedRequest);
+        } else if (lastUpdatedRequest.updated_at !== lastFullSyncUpdatedAtRef.current) {
+            if (fallbackFetchTimerRef.current) clearTimeout(fallbackFetchTimerRef.current);
+            fallbackFetchTimerRef.current = window.setTimeout(() => {
+                fallbackFetchTimerRef.current = null;
+                fetchFreshPrintRequest();
+            }, 500);
+        }
+    }, [lastUpdatedRequest, selectedRequestId, applyIncomingRequestPatch, syncClientAndCarForRequest, fetchFreshPrintRequest]);
+
+    // Dedicated fortified real-time Supabase postgres_changes channel (with JWT auth + auto-reconnect)
     useEffect(() => {
         if (!selectedRequestId) return;
 
-        const channel = supabase.channel(`print_report_realtime_${selectedRequestId}`)
-            .on(
-                'postgres_changes',
-                {
-                    event: 'UPDATE',
-                    schema: 'public',
-                    table: 'inspection_requests',
-                    filter: `id=eq.${selectedRequestId}`
-                },
-                (payload) => {
-                    const updated = payload.new as InspectionRequest;
-                    if (updated && updated.id === selectedRequestId) {
-                        let parsedAssignments = updated.technician_assignments;
-                        if (typeof parsedAssignments === 'string') {
-                            try { parsedAssignments = JSON.parse(parsedAssignments); } catch (e) {}
-                        }
-                        setDirectRequest(prev => ({
-                            ...(prev || {}),
-                            ...updated,
-                            technician_assignments: parsedAssignments !== undefined ? parsedAssignments : (prev?.technician_assignments || {})
-                        } as InspectionRequest));
-                    }
+        let isDisposed = false;
+        let channel: any = null;
+        let reconnectTimer: number | null = null;
+
+        const setupChannel = async () => {
+            if (isDisposed) return;
+
+            try {
+                const { data: { session } } = await supabase.auth.getSession();
+                if (session?.access_token) {
+                    await supabase.realtime.setAuth(session.access_token);
                 }
-            )
-            .subscribe();
+            } catch (e) {
+                console.warn('PrintReport realtime setAuth warning:', e);
+            }
+            if (isDisposed) return;
+
+            if (channel) {
+                try { await supabase.removeChannel(channel); } catch {}
+                channel = null;
+            }
+
+            channel = supabase.channel(`print_report_realtime_${selectedRequestId}`)
+                .on(
+                    'postgres_changes',
+                    {
+                        event: 'UPDATE',
+                        schema: 'public',
+                        table: 'inspection_requests',
+                        filter: `id=eq.${selectedRequestId}`
+                    },
+                    (payload) => {
+                        if (isDisposed) return;
+                        const updated = payload.new as InspectionRequest;
+                        if (updated && updated.id === selectedRequestId) {
+                            applyIncomingRequestPatch(updated, true);
+                            syncClientAndCarForRequest(updated, () => !isDisposed);
+                        }
+                    }
+                )
+                .subscribe((status) => {
+                    if (isDisposed) return;
+                    if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+                        console.warn(`PrintReport realtime channel ${selectedRequestId} status: ${status}`);
+                        if (!reconnectTimer && !isDisposed) {
+                            reconnectTimer = window.setTimeout(async () => {
+                                reconnectTimer = null;
+                                if (isDisposed) return;
+                                await setupChannel();
+                                if (!isDisposed) {
+                                    await fetchFreshPrintRequest(() => !isDisposed);
+                                }
+                            }, 3000);
+                        }
+                    }
+                });
+        };
+
+        setupChannel();
 
         return () => {
-            supabase.removeChannel(channel);
+            isDisposed = true;
+            if (reconnectTimer) clearTimeout(reconnectTimer);
+            if (fallbackFetchTimerRef.current) {
+                clearTimeout(fallbackFetchTimerRef.current);
+                fallbackFetchTimerRef.current = null;
+            }
+            if (channel) {
+                supabase.removeChannel(channel);
+            }
         };
-    }, [selectedRequestId]);
+    }, [selectedRequestId, applyIncomingRequestPatch, syncClientAndCarForRequest, fetchFreshPrintRequest]);
+
+    // Sync immediately when returning to the Print Preview tab/window after background idle
+    useEffect(() => {
+        if (!selectedRequestId) return;
+        let isDisposed = false;
+
+        const handleFocusOrVisible = () => {
+            if (document.visibilityState === 'hidden') return;
+            const now = Date.now();
+            if (now - lastVisibilityFetchAtRef.current < 8000) return;
+            lastVisibilityFetchAtRef.current = now;
+            fetchFreshPrintRequest(() => !isDisposed);
+        };
+
+        document.addEventListener('visibilitychange', handleFocusOrVisible);
+        window.addEventListener('focus', handleFocusOrVisible);
+        return () => {
+            isDisposed = true;
+            document.removeEventListener('visibilitychange', handleFocusOrVisible);
+            window.removeEventListener('focus', handleFocusOrVisible);
+        };
+    }, [selectedRequestId, fetchFreshPrintRequest]);
 
     const originalRequest = directRequest || storeRequest;
 
@@ -477,6 +622,7 @@ const PrintReport: React.FC = () => {
         setDirectClient(null);
         setDirectCar(null);
         setIsOldReportStampCollapsed(false);
+        lastFullSyncUpdatedAtRef.current = null;
     }, [selectedRequestId]);
     
     // Translation State
@@ -645,7 +791,7 @@ const PrintReport: React.FC = () => {
         const loadData = async () => {
             try {
                 // Check if store already has a fully-loaded request with details
-                const storeReq = requests.find(r => r.id === selectedRequestId);
+                const storeReq = requests.find(r => r.id === selectedRequestId) || searchedRequests?.find(r => r.id === selectedRequestId);
                 if (storeReq && typeof storeReq.category_notes !== 'undefined' && typeof storeReq.general_notes !== 'undefined') {
                     if (isMounted) {
                         setDirectRequest(storeReq);
@@ -664,30 +810,9 @@ const PrintReport: React.FC = () => {
 
                 if (data && !error) {
                     const fullReq = data as InspectionRequest;
-                    setDirectRequest(fullReq);
+                    applyIncomingRequestPatch(fullReq, true);
                     setIsDataReady(true);
-
-                    // Fetch client if missing from local memory
-                    if (fullReq.client_id) {
-                        const localClient = clients.find(c => c.id === fullReq.client_id);
-                        if (localClient) {
-                            setDirectClient(localClient);
-                        } else {
-                            const { data: cData } = await supabase.from('clients').select('*').eq('id', fullReq.client_id).maybeSingle();
-                            if (isMounted && cData) setDirectClient(cData as Client);
-                        }
-                    }
-
-                    // Fetch car if missing from local memory
-                    if (fullReq.car_id) {
-                        const localCar = cars.find(c => c.id === fullReq.car_id);
-                        if (localCar) {
-                            setDirectCar(localCar);
-                        } else {
-                            const { data: carData } = await supabase.from('cars').select('*').eq('id', fullReq.car_id).maybeSingle();
-                            if (isMounted && carData) setDirectCar(carData as Car);
-                        }
-                    }
+                    await syncClientAndCarForRequest(fullReq, () => isMounted);
                 } else {
                     setIsDataReady(true); // Don't hang forever
                 }
@@ -996,7 +1121,7 @@ const PrintReport: React.FC = () => {
     const foundInspectionType = request ? inspectionTypes.find(i => i.id === request.inspection_type_id) : undefined;
     const inspectionType: InspectionType = foundInspectionType ? {
         ...foundInspectionType,
-        finding_category_ids: (foundInspectionType.finding_category_ids && Array.isArray(foundInspectionType.finding_category_ids) && foundInspectionType.finding_category_ids.length > 0)
+        finding_category_ids: Array.isArray(foundInspectionType.finding_category_ids)
             ? foundInspectionType.finding_category_ids
             : safeCategories.map(c => c.id)
     } : {

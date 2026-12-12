@@ -1,5 +1,5 @@
 
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { useAppContext } from '../context/AppContext';
 import { supabase } from '../lib/supabaseClient';
 import { InspectionRequest, RequestStatus, PaymentType, Client } from '../types';
@@ -45,6 +45,7 @@ const WaitingForPaymentRequests: React.FC = () => {
         searchClients,
         ensureLocalClient,
         lastRemoteUpdateReq,
+        incomingRequest,
         setRequests
     } = useAppContext();
 
@@ -260,70 +261,164 @@ const WaitingForPaymentRequests: React.FC = () => {
         return { dataToDisplay: sourceData, carsWithHistory: carsWithHistorySet };
     }, [pendingRequests, requests, searchTerm, cars, clients]);
 
+    const checkedWaitingCarsRef = useRef<Set<string>>(new Set());
+    const lastWaitingInvalidatedReqIdRef = useRef<string | null>(null);
+    const seenWaitingReqIdsRef = useRef<Set<string>>(new Set());
+    const waitingCarsRef = useRef(cars);
+    useEffect(() => { waitingCarsRef.current = cars; }, [cars]);
+
+    const getWaitingCarSignature = useCallback((car: { id: string; plate_number?: string; plate_number_en?: string; vin?: string }) => {
+        return `${car.id}|${(car.plate_number || '').trim()}|${(car.plate_number_en || '').trim()}|${(car.vin || '').trim()}`;
+    }, []);
+
+    const invalidateWaitingCarForRequest = useCallback((req: InspectionRequest) => {
+        const incomingCar = waitingCarsRef.current.find(c => c.id === req.car_id);
+        const tokens = [
+            req.car_id,
+            incomingCar?.plate_number?.trim(),
+            incomingCar?.plate_number_en?.trim(),
+            incomingCar?.vin?.trim(),
+            req.car_snapshot?.plate_number?.trim(),
+            req.car_snapshot?.plate_number_en?.trim(),
+            req.car_snapshot?.vin?.trim()
+        ].filter((t): t is string => Boolean(t));
+
+        if (tokens.length > 0) {
+            for (const sig of Array.from(checkedWaitingCarsRef.current)) {
+                const parts = sig.split('|').filter(Boolean);
+                if (tokens.some(t => parts.includes(t))) {
+                    checkedWaitingCarsRef.current.delete(sig);
+                }
+            }
+        }
+    }, []);
+
+    useEffect(() => {
+        if (!incomingRequest || lastWaitingInvalidatedReqIdRef.current === incomingRequest.id) return;
+        lastWaitingInvalidatedReqIdRef.current = incomingRequest.id;
+        seenWaitingReqIdsRef.current.add(incomingRequest.id);
+        invalidateWaitingCarForRequest(incomingRequest);
+    }, [incomingRequest, invalidateWaitingCarForRequest]);
+
+    useEffect(() => {
+        if (!requests || requests.length === 0) return;
+        if (seenWaitingReqIdsRef.current.size === 0) {
+            requests.forEach(r => seenWaitingReqIdsRef.current.add(r.id));
+            return;
+        }
+        const newlyAdded = requests.filter(r => !seenWaitingReqIdsRef.current.has(r.id));
+        if (newlyAdded.length === 0) return;
+        newlyAdded.forEach(r => seenWaitingReqIdsRef.current.add(r.id));
+        if (newlyAdded.length <= 5) {
+            newlyAdded.forEach(r => invalidateWaitingCarForRequest(r));
+        }
+    }, [requests, invalidateWaitingCarForRequest]);
+
     useEffect(() => {
         const fetchHistory = async () => {
              const uniqueCarIds = Array.from(new Set(dataToDisplay.map(r => r.car_id))).filter(Boolean);
              if (uniqueCarIds.length === 0) return;
 
-             const chunks = [];
-             const chunkSize = 15;
-             for (let i = 0; i < uniqueCarIds.length; i += chunkSize) {
-                 chunks.push(uniqueCarIds.slice(i, i + chunkSize));
-             }
+             const uniqueCars = uniqueCarIds
+                .map(id => waitingCarsRef.current.find(c => c.id === id))
+                .filter((c): c is NonNullable<typeof c> => Boolean(c));
+
+             const uncheckedCars = uniqueCars.filter(c => !checkedWaitingCarsRef.current.has(getWaitingCarSignature(c)));
+             if (uncheckedCars.length === 0) return;
 
              const newHistorySet = new Set<string>();
+             const noIdentCarIds = uncheckedCars
+                .filter(c => !c.plate_number?.trim() && !c.plate_number_en?.trim() && !c.vin?.trim())
+                .map(c => c.id);
 
-             for (const chunk of chunks) {
-                 const chunkCars = cars.filter(c => chunk.includes(c.id));
-                 
-                 for (const car of chunkCars) {
-                     const plate = car.plate_number?.replace(/\s/g, '').toLowerCase();
-                     const plateEn = car.plate_number_en?.replace(/\s/g, '').toLowerCase();
-                     const vin = car.vin?.replace(/\s/g, '').toLowerCase();
+             if (noIdentCarIds.length > 0) {
+                 const { data: noIdentReqs, error: noIdentErr } = await supabase
+                     .from('inspection_requests')
+                     .select('car_id')
+                     .in('car_id', noIdentCarIds);
+                 if (noIdentErr) return;
+                 if (noIdentReqs) {
+                     const counts = new Map<string, number>();
+                     noIdentReqs.forEach((r: any) => counts.set(r.car_id, (counts.get(r.car_id) || 0) + 1));
+                     counts.forEach((cnt, id) => { if (cnt > 1) newHistorySet.add(id); });
+                 }
+             }
 
-                     if (!plate && !plateEn && !vin) {
-                         const { count } = await supabase
-                            .from('inspection_requests')
-                            .select('*', { count: 'exact', head: true })
-                            .eq('car_id', car.id);
-                         if (count && count > 1) newHistorySet.add(car.id);
-                         continue;
-                     }
+             const identCars = uncheckedCars.filter(c => Boolean(c.plate_number?.trim() || c.plate_number_en?.trim() || c.vin?.trim()));
+             if (identCars.length > 0) {
+                 const plates = Array.from(new Set(identCars.map(c => c.plate_number?.trim()).filter(Boolean))) as string[];
+                 const platesEn = Array.from(new Set(identCars.map(c => c.plate_number_en?.trim()).filter(Boolean))) as string[];
+                 const vins = Array.from(new Set(identCars.map(c => c.vin?.trim()).filter(Boolean))) as string[];
 
-                     let queryParts = [];
-                     if (plate) queryParts.push(`plate_number.ilike.${plate}`); // Using exact lowercase matching
-                     if (plateEn) queryParts.push(`plate_number_en.ilike.${plateEn}`);
-                     if (vin) queryParts.push(`vin.ilike.${vin}`);
+                 let filterOr = '';
+                 if (plates.length > 0) filterOr += `plate_number.in.(${plates.map(p => `"${p}"`).join(',')})`;
+                 if (platesEn.length > 0) filterOr += (filterOr ? ',' : '') + `plate_number_en.in.(${platesEn.map(p => `"${p}"`).join(',')})`;
+                 if (vins.length > 0) filterOr += (filterOr ? ',' : '') + `vin.in.(${vins.map(v => `"${v}"`).join(',')})`;
 
-                     const { data: matchingCars } = await supabase
-                        .from('cars')
-                        .select('id')
-                        .or(queryParts.join(','));
-                     
+                 if (filterOr) {
+                     const { data: matchingCars, error: carsErr } = await supabase
+                         .from('cars')
+                         .select('id, plate_number, plate_number_en, vin')
+                         .or(filterOr);
+                     if (carsErr) return;
+
                      if (matchingCars && matchingCars.length > 0) {
                          const matchingCarIds = matchingCars.map((c: any) => c.id);
-                         const { count } = await supabase
-                            .from('inspection_requests')
-                            .select('*', { count: 'exact', head: true })
-                            .in('car_id', matchingCarIds);
-                         
-                         if (count && count > 1) {
-                             newHistorySet.add(car.id);
+                         const { data: requestCounts, error: reqCountErr } = await supabase
+                             .from('inspection_requests')
+                             .select('car_id')
+                             .in('car_id', matchingCarIds);
+                         if (reqCountErr) return;
+
+                         if (requestCounts) {
+                             const identifierToCount = new Map<string, number>();
+                             requestCounts.forEach((rc: any) => {
+                                 const carRecord = matchingCars.find((c: any) => c.id === rc.car_id);
+                                 if (carRecord) {
+                                     if (carRecord.plate_number) {
+                                         const p = carRecord.plate_number.trim();
+                                         identifierToCount.set(p, (identifierToCount.get(p) || 0) + 1);
+                                     }
+                                     if (carRecord.plate_number_en) {
+                                         const p = carRecord.plate_number_en.trim();
+                                         identifierToCount.set(p, (identifierToCount.get(p) || 0) + 1);
+                                     }
+                                     if (carRecord.vin) {
+                                         const v = carRecord.vin.trim();
+                                         identifierToCount.set(v, (identifierToCount.get(v) || 0) + 1);
+                                     }
+                                 }
+                             });
+
+                             identCars.forEach(c => {
+                                 const p = c.plate_number?.trim();
+                                 const pEn = c.plate_number_en?.trim();
+                                 const v = c.vin?.trim();
+                                 if ((p && (identifierToCount.get(p) || 0) > 1) ||
+                                     (pEn && (identifierToCount.get(pEn) || 0) > 1) ||
+                                     (v && (identifierToCount.get(v) || 0) > 1)) {
+                                     newHistorySet.add(c.id);
+                                 }
+                             });
                          }
                      }
                  }
              }
-             
-             setServerCarsWithHistory(prev => {
-                 const next = new Set(prev);
-                 newHistorySet.forEach(id => next.add(id));
-                 return next;
-             });
+
+             uncheckedCars.forEach(c => checkedWaitingCarsRef.current.add(getWaitingCarSignature(c)));
+
+             if (newHistorySet.size > 0) {
+                 setServerCarsWithHistory(prev => {
+                     const next = new Set(prev);
+                     newHistorySet.forEach(id => next.add(id));
+                     return next;
+                 });
+             }
         };
 
         const timeoutId = setTimeout(fetchHistory, 1500);
         return () => clearTimeout(timeoutId);
-    }, [dataToDisplay, cars, supabase]);
+    }, [dataToDisplay, getWaitingCarSignature]);
 
     const combinedCarsWithHistory = useMemo(() => {
         const combined = new Set(carsWithHistory);

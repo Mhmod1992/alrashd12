@@ -37,7 +37,7 @@ export interface AppContextType {
     themeSetting: 'light' | 'dark' | 'system';
     setThemeSetting: (theme: 'light' | 'dark' | 'system') => void;
     page: Page;
-    setPage: (page: Page) => void;
+    setPage: (page: Page, options?: { skipUnsavedCheck?: boolean }) => void;
     goBack: () => void;
     settingsPage: SettingsPage;
     setSettingsPage: (page: SettingsPage) => void;

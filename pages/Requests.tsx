@@ -545,13 +545,42 @@ const Requests: React.FC = () => {
         }
     }, [lastRemoteDeleteId]);
 
+    const clientsRef = useRef(clients);
+    useEffect(() => { clientsRef.current = clients; }, [clients]);
+    const carsRef = useRef(cars);
+    useEffect(() => { carsRef.current = cars; }, [cars]);
+    const requestsRef = useRef(requests);
+    useEffect(() => { requestsRef.current = requests; }, [requests]);
+    const serverFetchedDataRef = useRef(serverFetchedData);
+    useEffect(() => { serverFetchedDataRef.current = serverFetchedData; }, [serverFetchedData]);
+
     // --- DIRECT REALTIME SYNC FOR serverFetchedData FROM CENTRAL APP CONTEXT ---
     // Instead of opening a redundant separate Realtime channel that duplicates subscriptions
     // and multiplies Egress bandwidth, we listen directly to the central AppContext events.
     useEffect(() => {
         if (!lastUpdatedRequest) return;
         if (lastUpdatedRequest.client_id || lastUpdatedRequest.car_id) {
-            refreshEntitiesForRequests([lastUpdatedRequest]);
+            const existingReq =
+                serverFetchedDataRef.current?.find(r => r.id === lastUpdatedRequest.id) ||
+                requestsRef.current.find(r => r.id === lastUpdatedRequest.id);
+            const clientMissing = Boolean(
+                lastUpdatedRequest.client_id &&
+                !clientsRef.current.some(c => c.id === lastUpdatedRequest.client_id)
+            );
+            const carMissing = Boolean(
+                lastUpdatedRequest.car_id &&
+                !carsRef.current.some(c => c.id === lastUpdatedRequest.car_id)
+            );
+            const linkChanged = Boolean(
+                existingReq && (
+                    (lastUpdatedRequest.client_id && existingReq.client_id !== lastUpdatedRequest.client_id) ||
+                    (lastUpdatedRequest.car_id && existingReq.car_id !== lastUpdatedRequest.car_id)
+                )
+            );
+
+            if (clientMissing || carMissing || linkChanged) {
+                refreshEntitiesForRequests([lastUpdatedRequest]);
+            }
         }
         setServerFetchedData(prev => {
             if (!prev) return null;
@@ -1729,20 +1758,76 @@ const Requests: React.FC = () => {
 
 
     const [serverCarsWithHistory, setServerCarsWithHistory] = useState<Set<string>>(new Set());
+    const checkedHistoryCarsRef = useRef<Set<string>>(new Set());
+    const lastHistoryInvalidatedReqIdRef = useRef<string | null>(null);
+    const seenHistoryReqIdsRef = useRef<Set<string>>(new Set());
+
+    const getCarHistorySignature = useCallback((car: Car) => {
+        return `${car.id}|${(car.plate_number || '').trim()}|${(car.plate_number_en || '').trim()}|${(car.vin || '').trim()}`;
+    }, []);
+
+    const invalidateCarHistorySignatureForRequest = useCallback((req: InspectionRequest) => {
+        const reqCar = carsRef.current.find(c => c.id === req.car_id);
+        const tokens = [
+            req.car_id,
+            reqCar?.plate_number?.trim(),
+            reqCar?.plate_number_en?.trim(),
+            reqCar?.vin?.trim(),
+            req.car_snapshot?.plate_number?.trim(),
+            req.car_snapshot?.plate_number_en?.trim(),
+            req.car_snapshot?.vin?.trim()
+        ].filter((t): t is string => Boolean(t));
+
+        if (tokens.length > 0) {
+            for (const sig of Array.from(checkedHistoryCarsRef.current)) {
+                const parts = sig.split('|').filter(Boolean);
+                if (tokens.some(t => parts.includes(t))) {
+                    checkedHistoryCarsRef.current.delete(sig);
+                }
+            }
+        }
+    }, []);
+
+    useEffect(() => {
+        if (!incomingRequest || lastHistoryInvalidatedReqIdRef.current === incomingRequest.id) return;
+        lastHistoryInvalidatedReqIdRef.current = incomingRequest.id;
+        seenHistoryReqIdsRef.current.add(incomingRequest.id);
+        invalidateCarHistorySignatureForRequest(incomingRequest);
+    }, [incomingRequest, invalidateCarHistorySignatureForRequest]);
+
+    useEffect(() => {
+        if (!requests || requests.length === 0) return;
+        if (seenHistoryReqIdsRef.current.size === 0) {
+            requests.forEach(r => seenHistoryReqIdsRef.current.add(r.id));
+            return;
+        }
+        const newlyAdded = requests.filter(r => !seenHistoryReqIdsRef.current.has(r.id));
+        if (newlyAdded.length === 0) return;
+        newlyAdded.forEach(r => seenHistoryReqIdsRef.current.add(r.id));
+        if (newlyAdded.length <= 5) {
+            newlyAdded.forEach(r => invalidateCarHistorySignatureForRequest(r));
+        }
+    }, [requests, invalidateCarHistorySignatureForRequest]);
 
     useEffect(() => {
         const fetchHistory = async () => {
              const uniqueCars = Array.from(new Set(dataToDisplay.map(r => r.car_id)))
-                .map(id => cars.find(c => c.id === id))
+                .map(id => carsRef.current.find(c => c.id === id))
                 .filter(Boolean) as Car[];
              
              if (uniqueCars.length === 0) return;
 
-             const plates = Array.from(new Set(uniqueCars.map(c => c.plate_number?.trim()).filter(Boolean))) as string[];
-             const platesEn = Array.from(new Set(uniqueCars.map(c => c.plate_number_en?.trim()).filter(Boolean))) as string[];
-             const vins = Array.from(new Set(uniqueCars.map(c => c.vin?.trim()).filter(Boolean))) as string[];
+             const uncheckedCars = uniqueCars.filter(c => !checkedHistoryCarsRef.current.has(getCarHistorySignature(c)));
+             if (uncheckedCars.length === 0) return;
 
-             if (plates.length === 0 && platesEn.length === 0 && vins.length === 0) return;
+             const plates = Array.from(new Set(uncheckedCars.map(c => c.plate_number?.trim()).filter(Boolean))) as string[];
+             const platesEn = Array.from(new Set(uncheckedCars.map(c => c.plate_number_en?.trim()).filter(Boolean))) as string[];
+             const vins = Array.from(new Set(uncheckedCars.map(c => c.vin?.trim()).filter(Boolean))) as string[];
+
+             if (plates.length === 0 && platesEn.length === 0 && vins.length === 0) {
+                 uncheckedCars.forEach(c => checkedHistoryCarsRef.current.add(getCarHistorySignature(c)));
+                 return;
+             }
 
              const newHistorySet = new Set<string>();
 
@@ -1752,19 +1837,23 @@ const Requests: React.FC = () => {
              if (platesEn.length > 0) filterOr += (filterOr ? ',' : '') + `plate_number_en.in.(${platesEn.map(p => `"${p}"`).join(',')})`;
              if (vins.length > 0) filterOr += (filterOr ? ',' : '') + `vin.in.(${vins.map(v => `"${v}"`).join(',')})`;
 
-             const { data: matchingCars } = await supabase
+             const { data: matchingCars, error: carsErr } = await supabase
                  .from('cars')
                  .select('id, plate_number, plate_number_en, vin')
                  .or(filterOr);
+
+             if (carsErr) return;
 
              if (matchingCars && matchingCars.length > 0) {
                  const matchingCarIds = matchingCars.map(c => c.id);
                  
                  // Check if these car IDs have more than 1 request total in the system
-                 const { data: requestCounts } = await supabase
+                 const { data: requestCounts, error: reqCountErr } = await supabase
                      .from('inspection_requests')
                      .select('car_id')
                      .in('car_id', matchingCarIds);
+
+                 if (reqCountErr) return;
 
                  if (requestCounts) {
                      const identifierToCount = new Map<string, number>();
@@ -1792,17 +1881,21 @@ const Requests: React.FC = () => {
                      });
                  }
              }
+
+             uncheckedCars.forEach(c => checkedHistoryCarsRef.current.add(getCarHistorySignature(c)));
              
-             setServerCarsWithHistory(prev => {
-                 const next = new Set(prev);
-                 newHistorySet.forEach(id => next.add(id));
-                 return next;
-             });
+             if (newHistorySet.size > 0) {
+                 setServerCarsWithHistory(prev => {
+                     const next = new Set(prev);
+                     newHistorySet.forEach(id => next.add(id));
+                     return next;
+                 });
+             }
         };
 
         const timeoutId = setTimeout(fetchHistory, 1000);
         return () => clearTimeout(timeoutId);
-    }, [dataToDisplay]);
+    }, [dataToDisplay, getCarHistorySignature]);
 
     const combinedCarsWithHistory = useMemo(() => {
         const combined = new Set(carsWithHistory);

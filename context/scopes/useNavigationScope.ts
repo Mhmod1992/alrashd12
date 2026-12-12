@@ -126,7 +126,7 @@ export const useNavigationScope = () => {
         setDeferredPrompt(null);
     }, [deferredPrompt]);
 
-    const setPage = useCallback((newPage: Page) => {
+    const setPage = useCallback((newPage: Page, options?: { skipUnsavedCheck?: boolean }) => {
         localStorage.setItem('lastActiveTime', Date.now().toString());
 
         const performPageChange = () => {
@@ -151,7 +151,7 @@ export const useNavigationScope = () => {
             }
         };
 
-        if (hasUnsavedChanges) {
+        if (hasUnsavedChanges && !options?.skipUnsavedCheck) {
             showConfirmModal({
                 title: 'تغييرات غير محفوظة',
                 message: 'هل أنت متأكد من مغادرة الصفحة؟ ستفقد أي تغييرات لم يتم حفظها.',
@@ -161,6 +161,10 @@ export const useNavigationScope = () => {
                 }
             });
             return;
+        }
+
+        if (options?.skipUnsavedCheck && hasUnsavedChanges) {
+            setHasUnsavedChanges(false);
         }
 
         performPageChange();

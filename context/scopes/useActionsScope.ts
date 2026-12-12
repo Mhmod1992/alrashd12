@@ -166,6 +166,7 @@ export const useActionsScope = (
         const leanRecord: Partial<InspectionRequest> & { id: string } = {
             id: merged.id,
             request_number: merged.request_number,
+            inspection_type_id: merged.inspection_type_id,
             status: merged.status,
             price: merged.price,
             payment_type: merged.payment_type,

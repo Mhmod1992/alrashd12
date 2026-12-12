@@ -1103,6 +1103,11 @@ const OrderPdf: React.FC<OrderPdfProps> = ({
           const textOnlyNotes = ((request.category_notes?.[catId] as Note[]) || []).filter(note => !note.image);
           const workshopNotes = textOnlyNotes.filter(note => !note.isFieldNote && note.stage !== 'field');
           const fieldNotes = textOnlyNotes.filter(note => note.isFieldNote || note.stage === 'field');
+          const isFieldNotesConfigured = !!reportSettings.categoryFieldNotesEnabled?.[catId];
+          const fieldTestStatus = request.inspection_data?.field_tested_categories?.[catId];
+          const isFieldTestClear = isFieldNotesConfigured && fieldNotes.length === 0 && (fieldTestStatus === 'tested_clear' || fieldTestStatus === true);
+          const isFieldTestNotTested = isFieldNotesConfigured && fieldNotes.length === 0 && fieldTestStatus === 'not_tested';
+          const hasFieldTestStatus = isFieldTestClear || isFieldTestNotTested;
 
           const categoryNoticeText = reportSettings.categoryNotices?.[catId];
           const excludedFindingsList = reportSettings.excludedNoticeFindings || [];
@@ -1147,7 +1152,7 @@ const OrderPdf: React.FC<OrderPdfProps> = ({
                   </View>
                 )}
 
-                {categoryFindings.length === 0 && textOnlyNotes.length === 0 && (
+                {categoryFindings.length === 0 && textOnlyNotes.length === 0 && !hasFieldTestStatus && (
                   <View style={{ alignItems: 'center', justifyContent: 'center', paddingVertical: 15, gap: 8 }}>
                     <Svg width="30" height="30" viewBox="0 0 24 24">
                       <Path d="M20 6L9 17l-5-5" stroke="#10b981" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" fill="none" />
@@ -1180,15 +1185,15 @@ const OrderPdf: React.FC<OrderPdfProps> = ({
                   </View>
                 )}
 
-                {textOnlyNotes.length > 0 && (
+                {(textOnlyNotes.length > 0 || hasFieldTestStatus) && (
                   <View style={styles.notesSection}>
                     {workshopNotes.length > 0 && (
-                      <View style={{ marginBottom: fieldNotes.length > 0 ? 8 : 0 }}>
+                      <View style={{ marginBottom: (fieldNotes.length > 0 || hasFieldTestStatus) ? 8 : 0 }}>
                         <Text
-                          style={{ fontSize: layoutSettings.sections.fontSize.technicianNotesHeader, fontWeight: 'bold', color: reportSettings.primaryColor, marginBottom: 6, borderBottomWidth: 1, borderBottomColor: '#f1f5f9', paddingBottom: 2, textAlign: 'right' }}
+                          style={{ fontSize: layoutSettings.sections.fontSize.technicianNotesHeader, fontWeight: 'bold', color: reportSettings.primaryColor, marginBottom: 6, borderBottomWidth: 1, borderBottomColor: '#f1f5f9', paddingBottom: 2, textAlign: reportDirection === 'ltr' ? 'left' : 'right' }}
                           minPresenceAhead={20}
                         >
-                          {fieldNotes.length > 0 ? (reportDirection === 'ltr' ? 'Technical Notes (Workshop):' : 'ملاحظات الفحص الفني (الورشة):') : (reportDirection === 'ltr' ? 'Technician Notes:' : 'ملاحظات الفني:')}
+                          {(fieldNotes.length > 0 || hasFieldTestStatus) ? (reportDirection === 'ltr' ? 'Technical Notes (Workshop):' : 'ملاحظات الفحص الفني (الورشة):') : (reportDirection === 'ltr' ? 'Technician Notes:' : 'ملاحظات الفني:')}
                         </Text>
                         {workshopNotes.map(note => {
                           const displayText = (note.displayTranslation?.isActive && note.translations?.[note.displayTranslation.lang])
@@ -1217,38 +1222,58 @@ const OrderPdf: React.FC<OrderPdfProps> = ({
                       </View>
                     )}
 
-                    {fieldNotes.length > 0 && (
+                    {(fieldNotes.length > 0 || hasFieldTestStatus) && (
                       <View style={{ marginTop: workshopNotes.length > 0 ? 6 : 0, paddingTop: workshopNotes.length > 0 ? 6 : 0, borderTopWidth: workshopNotes.length > 0 ? 1 : 0, borderTopColor: '#e2e8f0', borderTopStyle: 'dashed' }}>
                         <Text
-                          style={{ fontSize: layoutSettings.sections.fontSize.technicianNotesHeader, fontWeight: 'bold', color: '#047857', marginBottom: 6, borderBottomWidth: 1, borderBottomColor: '#f1f5f9', paddingBottom: 2, textAlign: 'right' }}
+                          style={{ fontSize: layoutSettings.sections.fontSize.technicianNotesHeader, fontWeight: 'bold', color: '#047857', marginBottom: 6, borderBottomWidth: 1, borderBottomColor: '#f1f5f9', paddingBottom: 2, textAlign: reportDirection === 'ltr' ? 'left' : 'right' }}
                           minPresenceAhead={20}
                         >
-                          {reportDirection === 'ltr' ? 'Field / Road Test Notes:' : 'الملاحظات الميدانية (تجربة الطريق):'}
+                          {reportSettings.categoryFieldNotesTitles?.[catId] ? `${reportSettings.categoryFieldNotesTitles[catId]}:` : (reportDirection === 'ltr' ? 'Field / Road Test Notes:' : 'الملاحظات الميدانية (تجربة الطريق):')}
                         </Text>
-                        {fieldNotes.map(note => {
-                          const displayText = (note.displayTranslation?.isActive && note.translations?.[note.displayTranslation.lang])
-                            ? note.translations[note.displayTranslation.lang]
-                            : note.text;
+                        {fieldNotes.length > 0 ? (
+                          fieldNotes.map(note => {
+                            const displayText = (note.displayTranslation?.isActive && note.translations?.[note.displayTranslation.lang])
+                              ? note.translations[note.displayTranslation.lang]
+                              : note.text;
 
-                          const highlight = note.highlightColor ? highlightBaseColors[note.highlightColor] : null;
+                            const highlight = note.highlightColor ? highlightBaseColors[note.highlightColor] : null;
 
-                          return (
-                            <View key={note.id} style={styles.noteItem} wrap={false}>
-                              <View style={[styles.noteBullet, { backgroundColor: '#059669' }]} />
-                              <Text style={styles.noteText}>
-                                <Text style={highlight ? {
-                                  backgroundColor: `rgba(${highlight.rgb}, 0.1)`,
-                                  color: highlight.text,
-                                  paddingHorizontal: 4,
-                                  borderRadius: 2,
-                                  fontWeight: 'bold'
-                                } : {}}>
-                                  {displayText}
+                            return (
+                              <View key={note.id} style={styles.noteItem} wrap={false}>
+                                <View style={[styles.noteBullet, { backgroundColor: '#059669' }]} />
+                                <Text style={styles.noteText}>
+                                  <Text style={highlight ? {
+                                    backgroundColor: `rgba(${highlight.rgb}, 0.1)`,
+                                    color: highlight.text,
+                                    paddingHorizontal: 4,
+                                    borderRadius: 2,
+                                    fontWeight: 'bold'
+                                  } : {}}>
+                                    {displayText}
+                                  </Text>
                                 </Text>
+                              </View>
+                            );
+                          })
+                        ) : isFieldTestClear ? (
+                          <View style={[styles.noteItem, { flexDirection: reportDirection === 'ltr' ? 'row' : 'row-reverse', alignItems: 'center' }]} wrap={false}>
+                            <Svg width="10" height="10" viewBox="0 0 24 24" style={{ marginLeft: reportDirection === 'ltr' ? 0 : 6, marginRight: reportDirection === 'ltr' ? 6 : 0 }}>
+                              <Path d="M5 13l4 4L19 7" stroke="#059669" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" fill="none" />
+                            </Svg>
+                            <Text style={[styles.noteText, { color: '#047857', fontWeight: 'bold', textAlign: reportDirection === 'ltr' ? 'left' : 'right' }]}>
+                              {reportDirection === 'ltr' ? 'Field test completed - No issues found' : 'تمت التجربة الميدانية - سليمة ولا توجد ملاحظات'}
+                            </Text>
+                          </View>
+                        ) : isFieldTestNotTested ? (
+                          <View style={[styles.noteItem, { flexDirection: reportDirection === 'ltr' ? 'row' : 'row-reverse', alignItems: 'center' }]} wrap={false}>
+                            <View style={[styles.noteBullet, { backgroundColor: '#ef4444', marginLeft: reportDirection === 'ltr' ? 0 : layoutSettings.notes.spacing.bulletMargin, marginRight: reportDirection === 'ltr' ? layoutSettings.notes.spacing.bulletMargin : 0 }]} />
+                            <Text style={[styles.noteText, { textAlign: reportDirection === 'ltr' ? 'left' : 'right' }]}>
+                              <Text style={{ backgroundColor: 'rgba(239, 68, 68, 0.12)', color: '#dc2626', paddingHorizontal: 5, paddingVertical: 1, borderRadius: 3, fontWeight: 'bold' }}>
+                                {reportDirection === 'ltr' ? 'Road test not conducted' : 'بدون تجربة ميدانية'}
                               </Text>
-                            </View>
-                          );
-                        })}
+                            </Text>
+                          </View>
+                        ) : null}
                       </View>
                     )}
                   </View>

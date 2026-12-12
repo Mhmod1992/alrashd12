@@ -29,100 +29,241 @@ import SmartPhoneInput from './SmartPhoneInput';
 import { arabicToEnglishNumerals, cleanSaudiPhoneNumber, getPlateSearchVariations, resolveRequestClientName } from '../lib/utils';
 import { Banknote, CreditCard, ArrowRightLeft, Clock } from 'lucide-react';
 
+const MAX_HISTORY_CACHE_ENTRIES = 1000;
+const clientHistoryCache = new Map<string, boolean>();
+const pendingClientChecks = new Map<string, Promise<boolean>>();
+const carHistoryCache = new Map<string, boolean>();
+const pendingCarChecks = new Map<string, Promise<boolean>>();
+const knownTableRequestIds = new Set<string>();
+let globalHistoryCacheVersion = 0;
+const historyVersionListeners = new Set<() => void>();
+
+const bumpHistoryCacheVersion = () => {
+    globalHistoryCacheVersion += 1;
+    historyVersionListeners.forEach(listener => listener());
+};
+
+const setBoundedCache = (cache: Map<string, boolean>, key: string, value: boolean) => {
+    if (cache.size >= MAX_HISTORY_CACHE_ENTRIES && !cache.has(key)) {
+        const firstKey = cache.keys().next().value;
+        if (firstKey !== undefined) {
+            cache.delete(firstKey);
+        }
+    }
+    cache.set(key, value);
+};
+
+const invalidateHistoryCachesForRequest = (req: InspectionRequest, allCars: Car[]) => {
+    let didInvalidate = false;
+
+    if (req.client_id && clientHistoryCache.has(req.client_id)) {
+        clientHistoryCache.delete(req.client_id);
+        didInvalidate = true;
+    }
+
+    const reqCar = allCars.find(c => c.id === req.car_id);
+    const carTokens = [
+        req.car_id,
+        reqCar?.plate_number?.replace(/\s/g, ''),
+        reqCar?.plate_number_en?.replace(/\s/g, ''),
+        reqCar?.vin?.replace(/\s/g, ''),
+        req.car_snapshot?.plate_number?.replace(/\s/g, ''),
+        req.car_snapshot?.plate_number_en?.replace(/\s/g, ''),
+        req.car_snapshot?.vin?.replace(/\s/g, '')
+    ].filter((t): t is string => Boolean(t));
+
+    if (carTokens.length > 0) {
+        for (const key of Array.from(carHistoryCache.keys())) {
+            const keyParts = key.split('|').filter(Boolean);
+            if (carTokens.some(token => keyParts.includes(token))) {
+                carHistoryCache.delete(key);
+                didInvalidate = true;
+            }
+        }
+    }
+
+    return didInvalidate;
+};
+
 const SmartRowWrapper: React.FC<{
     request: InspectionRequest;
     client: Client | undefined;
     car: Car | undefined;
     initialHasClientHistory: boolean;
     initialHasCarHistory: boolean;
+    cacheVersion: number;
     children: (hasClientHistory: boolean, hasCarHistory: boolean) => React.ReactNode;
-}> = ({ request, client, car, initialHasClientHistory, initialHasCarHistory, children }) => {
-    const [dynamicClientHistory, setDynamicClientHistory] = useState<boolean | null>(null);
-    const [dynamicCarHistory, setDynamicCarHistory] = useState<boolean | null>(null);
+}> = ({ request, client, car, initialHasClientHistory, initialHasCarHistory, cacheVersion, children }) => {
+    const clientId = request.client_id || '';
+    const isSystemDefault = Boolean(client?.is_system_default);
+    const targetCarId = car?.id || request.car_id || '';
+    const plate = (car?.plate_number || request.car_snapshot?.plate_number || '').trim();
+    const plateEn = (car?.plate_number_en || request.car_snapshot?.plate_number_en || '').trim();
+    const vin = (car?.vin || request.car_snapshot?.vin || '').trim();
+    const carCacheKey = [
+        targetCarId,
+        plate.replace(/\s/g, ''),
+        plateEn.replace(/\s/g, ''),
+        vin.replace(/\s/g, '')
+    ].join('|');
+
+    const [dynamicClientHistory, setDynamicClientHistory] = useState<boolean | null>(() => {
+        if (initialHasClientHistory) return true;
+        if (clientId && clientHistoryCache.has(clientId)) return clientHistoryCache.get(clientId)!;
+        return null;
+    });
+    const [dynamicCarHistory, setDynamicCarHistory] = useState<boolean | null>(() => {
+        if (initialHasCarHistory) return true;
+        if (carCacheKey !== '|||' && carHistoryCache.has(carCacheKey)) return carHistoryCache.get(carCacheKey)!;
+        return null;
+    });
 
     useEffect(() => {
         let isMounted = true;
-        
+
         const checkClient = async () => {
-            if (initialHasClientHistory || client?.is_system_default || !request.client_id) return;
+            if (initialHasClientHistory) {
+                if (clientId) setBoundedCache(clientHistoryCache, clientId, true);
+                if (isMounted) setDynamicClientHistory(true);
+                return;
+            }
+            if (isSystemDefault || !clientId) return;
+
+            if (clientHistoryCache.has(clientId)) {
+                const cached = clientHistoryCache.get(clientId)!;
+                if (isMounted) setDynamicClientHistory(cached);
+                return;
+            }
+
             try {
-                const { count, error } = await supabase
-                    .from('inspection_requests')
-                    .select('id', { count: 'exact', head: true })
-                    .eq('client_id', request.client_id);
-                
-                if (!error && isMounted && count && count > 1) {
-                    setDynamicClientHistory(true);
+                let checkPromise = pendingClientChecks.get(clientId);
+                if (!checkPromise) {
+                    checkPromise = (async () => {
+                        try {
+                            const { count, error } = await supabase
+                                .from('inspection_requests')
+                                .select('id', { count: 'exact', head: true })
+                                .eq('client_id', clientId);
+
+                            if (error) return false;
+                            const hasMoreThanOne = Boolean(count && count > 1);
+                            setBoundedCache(clientHistoryCache, clientId, hasMoreThanOne);
+                            return hasMoreThanOne;
+                        } finally {
+                            pendingClientChecks.delete(clientId);
+                        }
+                    })();
+                    pendingClientChecks.set(clientId, checkPromise);
+                }
+
+                const result = await checkPromise;
+                if (isMounted) {
+                    setDynamicClientHistory(result);
                 }
             } catch (e) {}
         };
 
         const checkCar = async () => {
-            if (initialHasCarHistory) return;
+            if (initialHasCarHistory) {
+                if (carCacheKey !== '|||') setBoundedCache(carHistoryCache, carCacheKey, true);
+                if (isMounted) setDynamicCarHistory(true);
+                return;
+            }
+            if (carCacheKey === '|||') return;
+
+            if (carHistoryCache.has(carCacheKey)) {
+                const cached = carHistoryCache.get(carCacheKey)!;
+                if (isMounted) setDynamicCarHistory(cached);
+                return;
+            }
+
             try {
-                 const plate = (car?.plate_number || request.car_snapshot?.plate_number || '').trim();
-                 const plateEn = (car?.plate_number_en || request.car_snapshot?.plate_number_en || '').trim();
-                 const vin = (car?.vin || request.car_snapshot?.vin || '').trim();
-                 const targetCarId = car?.id || request.car_id;
+                let checkPromise = pendingCarChecks.get(carCacheKey);
+                if (!checkPromise) {
+                    checkPromise = (async () => {
+                        try {
+                            const hasValidPlate = Boolean(plate && plate !== 'بدون لوحة' && plate.length > 1);
+                            const hasValidPlateEn = Boolean(plateEn && plateEn !== 'بدون لوحة' && plateEn.length > 1);
+                            const hasValidVin = Boolean(vin && vin.length > 3);
 
-                 const hasValidPlate = Boolean(plate && plate !== 'بدون لوحة' && plate.length > 1);
-                 const hasValidPlateEn = Boolean(plateEn && plateEn !== 'بدون لوحة' && plateEn.length > 1);
-                 const hasValidVin = Boolean(vin && vin.length > 3);
+                            let matchingCarIds: string[] = targetCarId ? [targetCarId] : [];
+                            let queryFailed = false;
 
-                 let matchingCarIds: string[] = targetCarId ? [targetCarId] : [];
+                            // 1. If plate is present, search for matching cars via exact plate variations
+                            if (hasValidPlate || hasValidPlateEn) {
+                                const rawP = hasValidPlate ? plate : plateEn;
+                                const variations = getPlateSearchVariations(rawP);
+                                if (variations.length > 0) {
+                                    const orFilters = variations.flatMap(v => {
+                                        const safeVal = v.replace(/"/g, '');
+                                        return [`plate_number.eq."${safeVal}"`, `plate_number_en.eq."${safeVal}"`];
+                                    });
+                                    const { data: carsFound, error: carsFoundErr } = await supabase
+                                        .from('cars')
+                                        .select('id')
+                                        .or(orFilters.join(','));
+                                    if (carsFoundErr) {
+                                        queryFailed = true;
+                                    } else if (carsFound && carsFound.length > 0) {
+                                        matchingCarIds = Array.from(new Set([...matchingCarIds, ...carsFound.map(c => c.id)]));
+                                    }
+                                }
+                            }
 
-                 // 1. If plate is present, search for matching cars via exact plate variations
-                 if (hasValidPlate || hasValidPlateEn) {
-                     const rawP = hasValidPlate ? plate : plateEn;
-                     const variations = getPlateSearchVariations(rawP);
-                     if (variations.length > 0) {
-                         const orFilters = variations.flatMap(v => {
-                             const safeVal = v.replace(/"/g, '');
-                             return [`plate_number.eq."${safeVal}"`, `plate_number_en.eq."${safeVal}"`];
-                         });
-                         const { data: carsFound } = await supabase
-                             .from('cars')
-                             .select('id')
-                             .or(orFilters.join(','));
-                         if (carsFound && carsFound.length > 0) {
-                             matchingCarIds = Array.from(new Set([...matchingCarIds, ...carsFound.map(c => c.id)]));
-                         }
-                     }
-                 }
+                            // 2. If VIN is present, search for matching cars via VIN
+                            if (hasValidVin) {
+                                const cleanVin = vin.replace(/\s/g, '');
+                                const { data: vinCars, error: vinErr } = await supabase
+                                    .from('cars')
+                                    .select('id')
+                                    .ilike('vin', `%${cleanVin}%`);
+                                if (vinErr) {
+                                    queryFailed = true;
+                                } else if (vinCars && vinCars.length > 0) {
+                                    matchingCarIds = Array.from(new Set([...matchingCarIds, ...vinCars.map(c => c.id)]));
+                                }
+                            }
 
-                 // 2. If VIN is present, search for matching cars via VIN
-                 if (hasValidVin) {
-                     const cleanVin = vin.replace(/\s/g, '');
-                     const { data: vinCars } = await supabase
-                         .from('cars')
-                         .select('id')
-                         .ilike('vin', `%${cleanVin}%`);
-                     if (vinCars && vinCars.length > 0) {
-                         matchingCarIds = Array.from(new Set([...matchingCarIds, ...vinCars.map(c => c.id)]));
-                     }
-                 }
+                            // 3. Count total inspection requests for all matched car IDs
+                            let hasMoreThanOne = false;
+                            if (matchingCarIds.length > 0) {
+                                const { count, error } = await supabase
+                                    .from('inspection_requests')
+                                    .select('id', { count: 'exact', head: true })
+                                    .in('car_id', matchingCarIds);
 
-                 // 3. Count total inspection requests for all matched car IDs
-                 if (matchingCarIds.length > 0) {
-                     const { count, error } = await supabase
-                        .from('inspection_requests')
-                        .select('id', { count: 'exact', head: true })
-                        .in('car_id', matchingCarIds);
-                        
-                    if (!error && isMounted && count && count > 1) {
-                        setDynamicCarHistory(true);
-                    }
-                 }
+                                if (error) {
+                                    queryFailed = true;
+                                } else if (count && count > 1) {
+                                    hasMoreThanOne = true;
+                                }
+                            }
+
+                            if (!queryFailed) {
+                                setBoundedCache(carHistoryCache, carCacheKey, hasMoreThanOne);
+                            }
+                            return hasMoreThanOne;
+                        } finally {
+                            pendingCarChecks.delete(carCacheKey);
+                        }
+                    })();
+                    pendingCarChecks.set(carCacheKey, checkPromise);
+                }
+
+                const result = await checkPromise;
+                if (isMounted) {
+                    setDynamicCarHistory(result);
+                }
             } catch (e) {}
         };
 
         checkClient();
         checkCar();
 
-        return () => { 
-            isMounted = false; 
+        return () => {
+            isMounted = false;
         };
-    }, [request.id, request.client_id, request.car_id, initialHasClientHistory, initialHasCarHistory, car, client]);
+    }, [clientId, isSystemDefault, initialHasClientHistory, targetCarId, plate, plateEn, vin, carCacheKey, initialHasCarHistory, cacheVersion]);
 
     const finalClientHistory = dynamicClientHistory !== null ? dynamicClientHistory : initialHasClientHistory;
     const finalCarHistory = dynamicCarHistory !== null ? dynamicCarHistory : initialHasCarHistory;
@@ -265,8 +406,57 @@ const RequestTable: React.FC<RequestTableProps> = React.memo(({
     settings, setPage, setSelectedRequestId, showConfirmModal, 
     deleteRequest, deletePendingRequest, updatePendingRequest, addNotification, can, updateRequest, createActivityLog,
     brokers, ensureEntitiesLoaded, updateClient, addClient, sendWhatsAppMessage, fetchCarModelsByMake,
-    searchClients, ensureLocalClient, systemDefaultClient
+    searchClients, ensureLocalClient, systemDefaultClient, incomingRequest
   } = useAppContext();
+
+  const [historyCacheVersion, setHistoryCacheVersion] = useState(() => globalHistoryCacheVersion);
+  const lastInvalidatedIncomingIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    const syncVersion = () => setHistoryCacheVersion(globalHistoryCacheVersion);
+    historyVersionListeners.add(syncVersion);
+    return () => {
+      historyVersionListeners.delete(syncVersion);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!incomingRequest || lastInvalidatedIncomingIdRef.current === incomingRequest.id) return;
+    lastInvalidatedIncomingIdRef.current = incomingRequest.id;
+    knownTableRequestIds.add(incomingRequest.id);
+
+    if (invalidateHistoryCachesForRequest(incomingRequest, cars)) {
+      bumpHistoryCacheVersion();
+    }
+  }, [incomingRequest, cars]);
+
+  useEffect(() => {
+    if (!requests || requests.length === 0) return;
+
+    if (knownTableRequestIds.size === 0) {
+      requests.forEach(r => knownTableRequestIds.add(r.id));
+      return;
+    }
+
+    const newlyAdded = requests.filter(r => !knownTableRequestIds.has(r.id));
+    if (newlyAdded.length === 0) return;
+
+    newlyAdded.forEach(r => knownTableRequestIds.add(r.id));
+
+    // Only invalidate on small live additions (e.g. locally created/converted requests or Realtime inserts),
+    // not bulk page loads or date-range switches.
+    if (newlyAdded.length <= 5) {
+      let didInvalidate = false;
+      newlyAdded.forEach(req => {
+        if (invalidateHistoryCachesForRequest(req, cars)) {
+          didInvalidate = true;
+        }
+      });
+      if (didInvalidate) {
+        bumpHistoryCacheVersion();
+      }
+    }
+  }, [requests, cars]);
 
   // Quick Edit Modals for Waiting Payment Requests
   const [clientModalRequest, setClientModalRequest] = useState<InspectionRequest | null>(null);
@@ -1296,6 +1486,7 @@ const RequestTable: React.FC<RequestTableProps> = React.memo(({
                                 car={car} 
                                 initialHasClientHistory={hasHistory} 
                                 initialHasCarHistory={hasCarHistory || false}
+                                cacheVersion={historyCacheVersion}
                             >
                                 {(lazyHasClientHistory, lazyHasCarHistory) => (
                                     <motion.tr 

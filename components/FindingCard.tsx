@@ -193,11 +193,11 @@ const FindingCard: React.FC<FindingCardProps> = ({
                     <button
                         onClick={(e) => { e.stopPropagation(); onRemove(finding.findingId); }}
                         disabled={isDeleting}
-                        className="absolute top-1 left-1 bg-white/90 dark:bg-slate-800/90 text-red-500 hover:text-red-700 p-0.5 rounded-full shadow-md opacity-0 group-hover:opacity-100 transition-all duration-200 transform scale-90 group-hover:scale-100 z-10"
+                        className="absolute top-1 left-1 bg-white/90 dark:bg-slate-800/90 text-red-500 hover:text-red-700 p-1 sm:p-0.5 rounded-full shadow-md opacity-90 sm:opacity-0 sm:group-hover:opacity-100 transition-all duration-200 transform sm:scale-90 sm:group-hover:scale-100 z-10"
                         type="button"
                         title="حذف"
                     >
-                        {isDeleting ? <Icon name="refresh-cw" className="w-3 h-3 animate-spin" /> : <Icon name="delete" className="w-3 h-3" />}
+                        {isDeleting ? <Icon name="refresh-cw" className="w-3.5 h-3.5 sm:w-3 sm:h-3 animate-spin" /> : <Icon name="delete" className="w-3.5 h-3.5 sm:w-3 sm:h-3" />}
                     </button>
                 )}
             </div>

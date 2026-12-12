@@ -381,7 +381,7 @@ const InspectionReport = React.forwardRef<HTMLDivElement, InspectionReportProps>
     }, [customFindingCategories]);
 
     const visibleCategoryIds = useMemo(() => {
-        if (inspectionType && Array.isArray(inspectionType.finding_category_ids) && inspectionType.finding_category_ids.length > 0) {
+        if (inspectionType && Array.isArray(inspectionType.finding_category_ids)) {
             return inspectionType.finding_category_ids;
         }
         return safeCustomCategories.map(c => c.id);

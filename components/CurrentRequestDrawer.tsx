@@ -125,7 +125,7 @@ export const CurrentRequestDrawer: React.FC<CurrentRequestDrawerProps> = ({
     const inspectionTypeName = inspectionType?.name || 'فحص عام';
 
     return (
-        <div className="hidden md:flex fixed left-0 top-32 z-30 items-start select-none">
+        <div className="hidden md:flex fixed left-0 top-32 z-[45] items-start select-none">
             {/* 1. Fully Minimized State: Slim Left Edge Handle (مثل مقبض طلبات اليوم) */}
             {viewState === 'minimized' && (
                 <button

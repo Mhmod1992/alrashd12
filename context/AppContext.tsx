@@ -1014,10 +1014,21 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         }
     }, [checkRealInternetConnection, addNotification, retryConnection]);
 
+    const lastVisibilityHandledAtRef = useRef<number>(0);
+    const isHandlingVisibilityRef = useRef<boolean>(false);
+
     // Network Status & Reconnection Effect
     useEffect(() => {
         const handleVisibilityChange = async () => {
-            if (document.visibilityState === 'visible') {
+            if (document.visibilityState !== 'visible') return;
+            const now = Date.now();
+            if (isHandlingVisibilityRef.current || now - lastVisibilityHandledAtRef.current < 2500) {
+                return;
+            }
+            isHandlingVisibilityRef.current = true;
+            lastVisibilityHandledAtRef.current = now;
+
+            try {
                 const { data: { session }, error } = await supabase.auth.getSession();
                 if ((error || !session) && authUserRef.current) {
                     // Try refresh
@@ -1048,6 +1059,8 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
                         }
                     }
                 }
+            } finally {
+                isHandlingVisibilityRef.current = false;
             }
         };
 
@@ -1081,7 +1094,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
             window.removeEventListener('offline', handleOffline);
             clearInterval(probeInterval);
         };
-    }, [verifyAndSyncInternetStatus, retryConnection, logout, fetchRequests]);
+    }, [verifyAndSyncInternetStatus, retryConnection, syncDeltas]);
 
     const [autoHealRetries, setAutoHealRetries] = useState(0);
 
@@ -1396,22 +1409,12 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
                     `name_en.ilike.%${token}%`
                 ]);
 
-                let modelsQuery = supabase.from('car_Models').select('id');
+                let modelsQuery = supabase.from('car_models').select('id');
                 if (modelOrConditions.length > 0) {
                     modelsQuery = modelsQuery.or(modelOrConditions.join(','));
                 }
-                const { data: models, error: modelsError } = await modelsQuery;
-                let finalModels = models;
-
-                if (modelsError) {
-                    let fallbackQuery = supabase.from('car_models').select('id');
-                    if (modelOrConditions.length > 0) {
-                        fallbackQuery = fallbackQuery.or(modelOrConditions.join(','));
-                    }
-                    const { data: fallbackModels } = await fallbackQuery;
-                    finalModels = fallbackModels;
-                }
-                const modelIds = finalModels?.map(m => m.id) || [];
+                const { data: models } = await modelsQuery;
+                const modelIds = models?.map(m => m.id) || [];
 
                 if (makeIds.length > 0 || modelIds.length > 0 || yearTokens.length > 0) {
                     let carQuery = supabase.from('cars').select('id');
